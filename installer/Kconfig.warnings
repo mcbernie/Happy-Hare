@@ -128,12 +128,13 @@ config W21
 @endrepeat@
 
 # Step/direction are required; enable and diagnostic pins may be unused.
-# UART is required only when a driver section is generated.
+# UART is required only for UART drivers. tmc2130 is rendered as an SPI driver (cs_pin/spi_bus,
+# see config/base/mmu_hardware.cfg) and must not warn about a missing UART pin.
 config W22
     def_bool y if PIN_GEAR_STEP = "" || PIN_GEAR_DIR = ""
 
 config W23
-    def_bool y if PARAM_GEAR_TMC != "" && PIN_GEAR_UART = ""
+    def_bool y if PARAM_GEAR_TMC != "" && PARAM_GEAR_TMC != "tmc2130" && PIN_GEAR_UART = ""
 
 # Only check additional motors that are present in the rendered configuration.
 @repeat var=i min=1 max=11@
@@ -141,14 +142,14 @@ config W22
     def_bool y if MULTIGEAR && PARAM_NUM_GATES > $(i) && (PIN_GEAR_STEP_$(i) = "" || PIN_GEAR_DIR_$(i) = "")
 
 config W23
-    def_bool y if MULTIGEAR && PARAM_NUM_GATES > $(i) && PARAM_GEAR_TMC != "" && PIN_GEAR_UART_$(i) = ""
+    def_bool y if MULTIGEAR && PARAM_NUM_GATES > $(i) && PARAM_GEAR_TMC != "" && PARAM_GEAR_TMC != "tmc2130" && PIN_GEAR_UART_$(i) = ""
 @endrepeat@
 
 config W24
     def_bool y if MMU_HAS_SELECTOR_STEPPER && (PIN_SELECTOR_STEP = "" || PIN_SELECTOR_DIR = "")
 
 config W25
-    def_bool y if MMU_HAS_SELECTOR_STEPPER && PARAM_SELECTOR_TMC != "" && PIN_SELECTOR_UART = ""
+    def_bool y if MMU_HAS_SELECTOR_STEPPER && PARAM_SELECTOR_TMC != "" && PARAM_SELECTOR_TMC != "tmc2130" && PIN_SELECTOR_UART = ""
 
 
 # -------------------------------------

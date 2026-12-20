@@ -52,6 +52,24 @@ class TestPinWarnings(unittest.TestCase):
         self.set_symbols(PIN_GEAR_STEP='')
         self.assertTrue(self.enabled('W22'))
 
+    def test_tmc2130_never_warns_about_missing_uart_pin(self):
+        """
+        tmc2130 is rendered with cs_pin/spi_bus (config/base/mmu_hardware.cfg), so a missing
+        UART pin is expected. Every other driver is rendered with uart_pin and must still warn.
+        """
+        self.set_symbols(PIN_GEAR_UART='', PIN_SELECTOR_UART='')
+        self.assertTrue(self.enabled('W23'))
+        self.assertTrue(self.enabled('W25'))
+        self.set_symbols(CHOICE_GEAR_TMC2130=True, CHOICE_SELECTOR_TMC2130=True)
+        self.assertFalse(self.enabled('W23'))
+        self.assertFalse(self.enabled('W25'))
+        self.set_symbols(CHOICE_GEAR_TMC5160=True, CHOICE_SELECTOR_TMC2660=True)
+        self.assertTrue(self.enabled('W23'))
+        self.assertTrue(self.enabled('W25'))
+        self.set_symbols(CHOICE_GEAR_TMC2209=True, CHOICE_SELECTOR_TMC2209=True)
+        self.assertTrue(self.enabled('W23'))
+        self.assertTrue(self.enabled('W25'))
+
     def test_no_selector_stepper_means_no_selector_pin_warnings(self):
         self.set_symbols(MMU_TYPE_BOX_TURTLE_1_0=True)
         self.assertFalse(self.enabled('MMU_HAS_SELECTOR_STEPPER'))
