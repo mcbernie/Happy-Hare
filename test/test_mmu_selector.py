@@ -655,8 +655,12 @@ class TestPrusaIdlerSelector(SelectorTestCase):
         selector = {u.name: u for u in hh.mmu.mmu_machine.units}['unit0'].selector
         self.assertEqual(selector.idler.idler_offsets,
                          [19.7, 15.3, 10.9, 6.4, 2.0, 23.5])
+        # The CAD idler offsets alone must NOT mark the shared CALIBRATED_SELECTOR flag:
+        # the linear selector offsets are still -1 here (no CAD fallback). See
+        # TestPrusaSelectorCalibrationState.
         from extras.mmu.unit.mmu_calibrator import CALIBRATED_SELECTOR
-        self.assertTrue(selector.calibrator.check_calibrated(CALIBRATED_SELECTOR))
+        self.assertFalse(selector.calibrator.check_calibrated(CALIBRATED_SELECTOR))
+        hh.close()
 
     def test_idler_offsets_follow_the_rotation_distance(self):
         """
@@ -801,6 +805,149 @@ class TestPrusaIdlerSelector(SelectorTestCase):
         self.assertEqual((sr.state >> 4) & 1, 0)
         idler._set_idler_to_gate(0)   # 16 -> 0: backward, dir 1 -> physical 1
         self.assertEqual((sr.state >> 4) & 1, 1)
+
+
+class TestPrusaSelectorCalibrationState(unittest.TestCase):
+    """
+    MMU3: the linear selector axis and the idler share ONE flag, CALIBRATED_SELECTOR.
+
+    The idler falls back to vendor CAD offsets, the linear selector has no such fallback and
+    stays at -1 placeholders until MMU_CALIBRATE_SELECTOR. When the idler alone could set
+    the shared flag, a fresh install reported a calibrated selector whose _select_gate then
+    silently skipped the carriage move (offset -1 -> no position). The flag must require BOTH
+    offset lists, whichever one is completed last.
+
+    Deliberately NOT a SelectorTestCase: most of these start uncalibrated.
+    """
+
+    PROFILE = 'prusa_mmu3'
+
+    def tearDown(self):
+        self.hh.close()
+
+    def boot(self, calibrate=False):
+        self.hh = session(self.PROFILE)
+        self.hh.boot(calibrate=calibrate)
+        self.unit = self.hh.mmu.mmu_unit(0)
+        self.selector = self.unit.selector
+
+    def calibrated(self):
+        from extras.mmu.unit.mmu_calibrator import CALIBRATED_SELECTOR
+        return self.unit.calibrator.check_calibrated(CALIBRATED_SELECTOR)
+
+    def selector_axis(self):
+        """The linear selector carriage (the idler publishes a second axis)."""
+        for axis in self.hh.printer.harness_selectors:
+            if getattr(axis, 'idler', None) is None:
+                return axis
+        self.fail('no linear selector axis published for prusa_mmu3')
+
+    def test_cad_idler_offsets_alone_do_not_mark_the_selector_calibrated(self):
+        self.boot()
+        self.assertNotIn(-1, self.selector.idler.idler_offsets, 'CAD idler fallback missing')
+        self.assertEqual(self.selector.selector_offsets, [-1] * 5)
+        self.assertFalse(self.calibrated())
+        self.assertEqual(self.selector.get_uncalibrated_gates(list(range(5))), [0, 1, 2, 3, 4])
+
+    def test_calibrating_every_selector_gate_completes_calibration(self):
+        """The CAD idler offsets are present, so the LAST selector gate flips the flag."""
+        self.boot()
+        axis = self.selector_axis()
+        offsets = axis.nominal_gate_offsets()
+        for gate, offset in enumerate(offsets):
+            self.assertFalse(self.calibrated(), 'calibrated before gate %d was measured' % gate)
+            axis.place(offset)
+            self.hh.run_gcode('MMU_CALIBRATE_SELECTOR UNIT=0 GATE=%d' % gate)
+        self.assertNotIn(-1, self.selector.selector_offsets, self.hh.errors)
+        self.assertTrue(self.calibrated())
+
+    def test_calibrating_the_idler_does_not_hide_a_reset_selector(self):
+        self.boot(calibrate=True)
+        self.assertTrue(self.calibrated())
+        self.hh.run_gcode('MMU_CALIBRATE_SELECTOR UNIT=0 RESET=1')
+        self.assertFalse(self.calibrated())
+
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=0 POSITION=19.7')
+        self.assertFalse(self.calibrated(), 'idler calibration masked -1 selector offsets')
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 RESET=1')
+        self.assertFalse(self.calibrated(), 'idler reset masked -1 selector offsets')
+
+    def test_an_incomplete_idler_keeps_the_selector_uncalibrated(self):
+        """...and completing the idler afterwards marks the unit calibrated again."""
+        self.boot(calibrate=True)
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=-1 SAVE=0')
+        self.assertFalse(self.calibrated())
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=10.9 SAVE=0')
+        self.assertTrue(self.calibrated())
+
+    def test_stored_incomplete_idler_offsets_are_not_calibrated_at_ready(self):
+        """Complete selector offsets must not mark the unit calibrated past a -1 idler offset."""
+        from extras.mmu.mmu_constants import VARS_MMU_IDLER_OFFSETS
+        self.boot(calibrate=True)
+        idler_offsets = list(self.selector.idler.idler_offsets)
+        idler_offsets[3] = -1
+        self.selector.var_manager.set(VARS_MMU_IDLER_OFFSETS, idler_offsets, namespace='unit0')
+        self.selector.handle_ready()                    # as if klippy restarted with these vars
+        self.assertNotIn(-1, self.selector.selector_offsets)
+        self.assertFalse(self.calibrated())
+        self.assertEqual(self.selector.idler.get_uncalibrated_lgates(list(range(5))), [3])
+
+    def restart_with_idler_offsets(self, idler_offsets):
+        """Persist idler offsets and re-run handle_ready, as if klippy restarted."""
+        from extras.mmu.mmu_constants import VARS_MMU_IDLER_OFFSETS
+        self.selector.var_manager.set(VARS_MMU_IDLER_OFFSETS, idler_offsets, namespace='unit0')
+        self.selector.handle_ready()
+        self.hh.gcode.errors.clear()                    # "Incorrect number of gates" is expected
+
+    def errors_text(self):
+        return "\n".join(self.hh.errors)
+
+    def test_a_missing_disengaged_idler_offset_blocks_selection_with_a_hint(self):
+        """
+        A saved list with only num_gates entries is padded with -1 for the disengaged
+        position. No GATE is uncalibrated, yet the unit is - the user must be told
+        which idler position to calibrate rather than get a bare "not calibrated".
+        """
+        self.boot(calibrate=True)
+        self.restart_with_idler_offsets(list(self.selector.idler.idler_offsets[:5]))
+        self.assertFalse(self.calibrated())
+
+        self.hh.run_gcode('MMU_SELECT GATE=1')
+        errors = self.errors_text()
+        self.assertIn('MMU_CALIBRATE_IDLER UNIT=0', errors)
+        self.assertIn('local gates: 5 (disengaged)', errors)
+        self.assertNotIn('Selector is not calibrated', errors)
+
+    def test_selector_calibration_names_the_missing_idler_position(self):
+        """MMU_CALIBRATE_SELECTOR must not end silently when the idler blocks completion."""
+        self.boot(calibrate=True)
+        self.restart_with_idler_offsets(list(self.selector.idler.idler_offsets[:5]))
+        axis = self.selector_axis()
+        axis.place(axis.nominal_gate_offsets()[1])
+        self.hh.gcode.raw.clear()
+        self.hh.gcode.console.clear()
+        self.hh.run_gcode('MMU_CALIBRATE_SELECTOR UNIT=0 GATE=1')
+        output = "\n".join(self.hh.gcode.console + self.hh.gcode.raw)
+        self.assertNotIn('Selector calibration complete', output)
+        self.assertIn('MMU_CALIBRATE_IDLER UNIT=0', output)
+        self.assertIn('local gates: 5 (disengaged)', output)
+
+    def test_idler_gaps_point_to_mmu_calibrate_idler(self):
+        self.boot(calibrate=True)
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=-1 SAVE=0')
+        self.hh.run_gcode('MMU_SELECT GATE=2')
+        errors = self.errors_text()
+        self.assertIn('MMU_CALIBRATE_IDLER UNIT=0', errors)
+        self.assertIn('local gates: 2', errors)
+        self.assertNotIn('MMU_CALIBRATE_SELECTOR', errors)
+
+    def test_selector_gaps_point_to_mmu_calibrate_selector_only(self):
+        self.boot(calibrate=True)
+        self.hh.run_gcode('MMU_CALIBRATE_SELECTOR UNIT=0 RESET=1')
+        self.hh.run_gcode('MMU_SELECT GATE=2')
+        errors = self.errors_text()
+        self.assertIn('MMU_CALIBRATE_SELECTOR to calibrate selector for gates: 2', errors)
+        self.assertNotIn('MMU_CALIBRATE_IDLER', errors)
 
 
 class TestMultiUnitSelectors(SelectorTestCase):

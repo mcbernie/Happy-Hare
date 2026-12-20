@@ -188,6 +188,15 @@ class BaseSelector:
         return []
 
 
+    def get_calibration_hints(self, check_gates):
+        """
+        Returns a list of additional, actionable calibration messages for selector
+        components that are not covered by get_uncalibrated_gates() (e.g. the MMU3
+        idler). Each entry is reported as a required calibration step.
+        """
+        return []
+
+
     def _local_gate(self, gate):
         """
         Convert an absolute gate number to a local gate index for this unit.

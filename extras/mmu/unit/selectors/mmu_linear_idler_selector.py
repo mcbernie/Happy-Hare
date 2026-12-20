@@ -83,8 +83,13 @@ class LinearIdlerSelector(LinearSelector):
         self.idler.handle_connect()
 
     def handle_ready(self):
-        super().handle_ready()
+        # Idler offsets are loaded FIRST: the selector and the idler share the single
+        # CALIBRATED_SELECTOR flag, and LinearSelector.handle_ready() decides on it (and
+        # restores the persisted position based on it) via _is_fully_calibrated(), which
+        # needs both offset lists
         self.idler.handle_ready()
+        super().handle_ready()
+        self.idler._check_calibrated()
 
     def handle_disconnect(self):
         super().handle_disconnect()
@@ -125,6 +130,36 @@ class LinearIdlerSelector(LinearSelector):
         status = super().get_status(eventtime)
         status.update(self.idler.get_status())
         return status
+
+    def get_calibration_hints(self, check_gates):
+        """
+        Idler gaps are reported separately from the selector gates (which point to
+        MMU_CALIBRATE_SELECTOR) because they need MMU_CALIBRATE_IDLER and are
+        addressed by local gate, including the disengaged position.
+        """
+        lgates = self.idler.get_uncalibrated_lgates(check_gates)
+        if not lgates:
+            return []
+        disengaged = self.idler._disengaged_gate
+        lgate_str = ",".join(
+            "%d (disengaged)" % lgate if lgate == disengaged else str(lgate) for lgate in lgates
+        )
+        return [
+            "Use MMU_CALIBRATE_IDLER UNIT=%d LGATE=<n> POSITION=<pos> (or RESET=1 for CAD defaults)"
+            " to calibrate idler for local gates: %s" % (self.mmu_unit.unit_index, lgate_str)
+        ]
+
+
+    # Internal Implementation --------------------------------------------------
+
+    def _is_fully_calibrated(self):
+        """
+        The selector is only usable when BOTH the linear selector offsets and the
+        idler offsets (incl. the disengaged position) are known. The idler has CAD
+        fallbacks but the linear selector does not, so checking either alone could
+        mark the unit calibrated while selection would silently skip the move.
+        """
+        return super()._is_fully_calibrated() and self.idler.offsets_complete()
 
 
 # -----------------------------------------------------------------------------------------------------------
@@ -207,9 +242,10 @@ class LinearSelectorIdler:
 
     def handle_ready(self):
         """
-        Loads per-gate idler offsets from mmu_vars.cfg, ensures list sizing
-        matches num_gates + 1 (disengaged), and sets calibrated status when
-        all offsets are known.
+        Loads per-gate idler offsets from mmu_vars.cfg (or the vendor CAD defaults)
+        and ensures list sizing matches num_gates + 1 (disengaged). Does NOT touch
+        CALIBRATED_SELECTOR: that flag is shared with the linear selector axis and
+        is decided by LinearIdlerSelector once both offset lists are loaded.
         """
         def ensure_list_size(lst, size, default_value=-1):
             lst = lst[:size]
@@ -223,9 +259,6 @@ class LinearSelectorIdler:
             else:
                 self.mmu.log_error("Incorrect number of gates specified in %s. Adjusted length" % VARS_MMU_IDLER_OFFSETS)
                 self.idler_offsets = ensure_list_size(self.idler_offsets, self.mmu_unit.num_gates + 1)
-
-            if not any(x == -1 for x in self.idler_offsets):
-                self.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
         else:
             # No saved offsets: fall back to the vendor CAD defaults (derived
             # from Prusa's factory idler geometry) so a fresh install has
@@ -235,7 +268,6 @@ class LinearSelectorIdler:
             if not any(x == -1 for x in defaults):
                 self.mmu.log_always("Idler offsets not found in mmu_vars.cfg. Using CAD defaults: %s" % defaults)
                 self.idler_offsets = defaults
-                self.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
             else:
                 self.mmu.log_always("Warning: Idler offsets not found in mmu_vars.cfg. Probably not calibrated")
                 self.idler_offsets = [-1] * (self.mmu_unit.num_gates + 1)
@@ -375,6 +407,18 @@ class LinearSelectorIdler:
         ]
 
 
+    def get_uncalibrated_lgates(self, check_gates):
+        """
+        Local gate indexes with a missing idler offset, restricted to check_gates.
+        The disengaged position (lgate == num_gates) is always included when missing
+        because every gate selection needs it.
+        """
+        missing = [self.mmu_unit.local_gate(g) for g in self.get_uncalibrated_gates(check_gates)]
+        if self.idler_offsets[self._disengaged_gate] == -1:
+            missing.append(self._disengaged_gate)
+        return missing
+
+
     # Internal Implementation --------------------------------------------------
 
     def _set_idler_to_gate(self, lgate):
@@ -410,8 +454,19 @@ class LinearSelectorIdler:
             self.idler_state = FILAMENT_DRIVE_STATE
 
 
+    def offsets_complete(self):
+        """True when every idler offset (all gates + disengaged) is known."""
+        offsets = getattr(self, 'idler_offsets', None) # Not loaded before handle_ready()
+        return bool(offsets) and not any(x == -1 for x in offsets)
+
+
     def _check_calibrated(self):
-        if not any(x == -1 for x in self.idler_offsets):
+        """
+        Set or clear the shared CALIBRATED_SELECTOR flag. It requires the linear
+        selector offsets as well as the idler offsets, so delegate the decision to
+        the owning LinearIdlerSelector.
+        """
+        if self.selector._is_fully_calibrated():
             self.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
         else:
             self.calibrator.mark_not_calibrated(CALIBRATED_SELECTOR)

@@ -233,7 +233,7 @@ class LinearSelector(PhysicalSelector):
                 self.mmu.log_error("Incorrect number of gates specified in %s. Adjusted length" % VARS_MMU_SELECTOR_OFFSETS)
                 self.selector_offsets = ensure_list_size(self.selector_offsets, self.mmu_unit.num_gates)
 
-            if not any(x == -1 for x in self.selector_offsets):
+            if self._is_fully_calibrated():
                 self.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
         else:
             self.mmu.log_always("Warning: Selector offsets not found in mmu_vars.cfg. Probably not calibrated")
@@ -260,6 +260,15 @@ class LinearSelector(PhysicalSelector):
 
     def handle_disconnect(self):
         super().handle_disconnect()
+
+
+    def _is_fully_calibrated(self):
+        """
+        True when every per-gate selector offset is known (none is the -1 placeholder),
+        i.e. when CALIBRATED_SELECTOR may be set. Subclasses that need additional
+        per-gate calibration under the same flag (e.g. the MMU3 idler) extend this.
+        """
+        return not any(x == -1 for x in self.selector_offsets)
 
 
     def _gate_position(self, lgate):
@@ -838,7 +847,7 @@ class MmuCalibrateSelectorCommand(BaseCommand):
                 else:
                     successful = selector._calibrate_selector(gate, extrapolate=extrapolate, save=save)
 
-                if not any(x == -1 for x in selector.selector_offsets):
+                if selector._is_fully_calibrated():
                     selector.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
 
                 # If not fully calibrated turn off the selector stepper to ease next step, else activate by homing
@@ -850,6 +859,9 @@ class MmuCalibrateSelectorCommand(BaseCommand):
                     # Leave MMU is usable state with user visualization
                     mmu.refresh_tool_gate()
                 else:
+                    # Other selector components (e.g. MMU3 idler) may still block completion
+                    for hint in selector.get_calibration_hints(mmu_unit.gate_range()):
+                        mmu.log_always(hint)
                     selector.disable_motors()
 
         except MmuError as ee:

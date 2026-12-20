@@ -707,8 +707,11 @@ class Session:
         # Every unit, not just the ones with a physical selector: bowden, gear and encoder
         # seeding apply to a VirtualSelector machine too, and skipping them left BoxTurtle
         # booting with "Calibration steps are not complete" for no reason.
+        # The selector axis only: an MMU3 unit also publishes an IdlerAxis, which used to
+        # overwrite it here and left the linear selector offsets unseeded (-1).
         axes = {axis.unit.name: axis
-                for axis in (getattr(self.printer, 'harness_selectors', None) or ())}
+                for axis in (getattr(self.printer, 'harness_selectors', None) or ())
+                if getattr(axis, 'idler', None) is None}
         applied = {}
         for unit in self.mmu.mmu_machine.units:
             axis = axes.get(unit.name)
@@ -792,7 +795,8 @@ class Session:
                                       namespace=unit.name)
                 if hasattr(idler, 'idler_offsets'):
                     idler.idler_offsets = list(idler_offsets)
-                    idler.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
+                    # Shared flag: let HH decide from BOTH offset lists
+                    idler._check_calibrated()
                 done['idler_offsets'] = idler_offsets
 
             if done:

@@ -693,6 +693,8 @@ class MmuCalibrator:
             if uncalibrated:
                 info = "\n- Use MMU_CALIBRATE_SELECTOR to calibrate selector for gates: %s" % ",".join(map(str, uncalibrated))
                 add_msg(info, u.p.autocal_selector)
+            for hint in u.selector.get_calibration_hints(unit_check_gates):
+                add_msg("\n- %s" % hint, False)
 
         # Rotation distance of first gate of unit --------------------
 
