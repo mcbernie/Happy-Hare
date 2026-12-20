@@ -15,6 +15,12 @@ if MMU_TYPE_PRUSA_MMU3_3_0
   config PARAM_VERSION
     default "3.0"
 
+  # NOTE: the MMU board carries 0.22 Ohm sense resistors (R220, verified on
+  # an MMU2S board of the same design). The MMU3 defaults keep the 0.110
+  # they were tuned with, so the TMCs physically run at ~54% of the
+  # configured current. Left unchanged on purpose: correcting it here would
+  # double the current of existing, working MMU3 setups.
+
   rsource "prusa/Kconfig.common"
 
 endif
@@ -50,11 +56,32 @@ if MMU_TYPE_PRUSA_MMU2S_2_0
       Must exceed idler_homing_range + idler_homing_tolerance (27.5)
       or homing fails with "No trigger after full movement".
 
+  # Sense resistors: the board carries 0.22 Ohm (marking "R220", two per
+  # TMC2130, verified on a real MMU2S board). The MMU3 defaults assume
+  # 0.110, so there the TMCs actually run at ~54% of the configured
+  # current (Klipper scales with 1/(Rsense + 0.02): 0.13/0.24). The
+  # currents below are the MMU3 values converted to the correct sense
+  # resistor so the physical current -- and therefore the behaviour the
+  # SGT/speed values were tuned with -- stays the same.
+  config PARAM_GEAR_SENSE_RESISTOR
+    default 0.220
+  config PARAM_SELECTOR_SENSE_RESISTOR
+    default 0.220
   config PARAM_IDLER_SENSE_RESISTOR
-    default 0.110
-    help
-      Prusa firmware current tables imply 0.22 Ohm on this board;
-      verify the resistor marking (R220/R110) -- pending.
+    default 0.220
+
+  config PARAM_GEAR_RUN_CURRENT
+    default 0.27		# MMU3 0.5 @ 0.110
+  config PARAM_GEAR_HOLD_CURRENT
+    default 0.005		# MMU3 0.01 @ 0.110
+  config PARAM_SELECTOR_RUN_CURRENT
+    default 0.43		# MMU3 0.8 @ 0.110
+  config PARAM_SELECTOR_HOLD_CURRENT
+    default 0.16		# MMU3 0.3 @ 0.110
+  config PARAM_IDLER_RUN_CURRENT
+    default 0.43		# MMU3 0.8 @ 0.110
+  config PARAM_IDLER_HOLD_CURRENT
+    default 0.054		# MMU3 0.1 @ 0.110
 
   config PARAM_IDLER_SGT
     default 10

@@ -692,11 +692,15 @@ class TestEveryBootableProfile(unittest.TestCase):
         self.assertEqual(cfg.getfloat(params, 'idler_homing_tolerance'), 2.0)
         self.assertEqual(cfg.getfloat('mmu_stepper unit0_idler', 'homing_move_dist'), 30.0)
 
-        # Same board: TMC2130s, SGT starting values and sense resistors as the MMU3
-        for name in ('gear', 'selector', 'idler'):
+        # Real 0.22 Ohm sense resistors (R220, verified on an MMU2S board) with the MMU3
+        # currents converted so the physical current matches the tuned MMU3
+        expected = {'gear': (0.27, 0.005), 'selector': (0.43, 0.16), 'idler': (0.43, 0.054)}
+        for name, (run, hold) in expected.items():
             with self.subTest(tmc=name):
                 section = 'tmc2130 mmu_stepper unit0_%s' % name
-                self.assertEqual(cfg.getfloat(section, 'sense_resistor'), 0.110)
+                self.assertEqual(cfg.getfloat(section, 'sense_resistor'), 0.220)
+                self.assertEqual(cfg.getfloat(section, 'run_current'), run)
+                self.assertEqual(cfg.getfloat(section, 'hold_current'), hold)
         self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_idler', 'driver_SGT'), 10)
         self.assertIn('mmu_sr', hh.printer.lookup_object('pins').chips)
 
