@@ -48,6 +48,13 @@ class LinearIdlerSelectorParameters(LinearSelectorParameters):
         # 1 = release moves the idler clear to the disengaged/away position instead,
         #     matching stock Prusa MMU3 firmware (costs an idler move on next re-engage)
         ParamSpec('idler_release_to_away',   'int',    0, section="IDLER", limits=dict(minval=0, maxval=1)),
+        # Plausibility-checked homing (Prusa firmware style, needed for the MMU2S hard stop):
+        # >0 = expected stop-to-stop travel in idler mm. The idler first moves away from the
+        #      endstop by this distance (+ tolerance), then homes and rejects the result if the
+        #      homing move was shorter than range - tolerance (StallGuard false trigger)
+        # 0  = disabled, single homing move
+        ParamSpec('idler_homing_range',      'float', 0.0, section="IDLER", limits=dict(minval=0.0)),
+        ParamSpec('idler_homing_tolerance',  'float', 2.0, section="IDLER", limits=dict(minval=0.0)),
     )
 
     def __init__(self, config, selector):
@@ -96,9 +103,17 @@ class LinearIdlerSelector(LinearSelector):
         self.idler.handle_disconnect()
 
     def home(self):
-        # Home selector, then idler (MMU3 requires both before operation)
+        """
+        Home selector, then idler (both are required before operation).
+
+        The selector homing parks the idler first (filament_hold_move), which homes
+        an unhomed idler. In that case it is not homed a second time, so the idler
+        is homed exactly once per call.
+        """
+        homings = self.idler.homing_count
         super().home()
-        self.idler.home()
+        if self.idler.homing_count == homings:
+            self.idler.home()
 
     def filament_drive(self, buzz_gear=True):
         return self.idler.idler_down(buzz_gear=buzz_gear)
@@ -144,9 +159,12 @@ class LinearIdlerSelector(LinearSelector):
         lgate_str = ",".join(
             "%d (disengaged)" % lgate if lgate == disengaged else str(lgate) for lgate in lgates
         )
+        # RESET=1 only helps when the vendor has CAD idler offsets (not the MMU2S)
+        has_cad = not any(x == -1 for x in self.p.cad_idler_offsets)
         return [
-            "Use MMU_CALIBRATE_IDLER UNIT=%d LGATE=<n> POSITION=<pos> (or RESET=1 for CAD defaults)"
-            " to calibrate idler for local gates: %s" % (self.mmu_unit.unit_index, lgate_str)
+            "Use MMU_CALIBRATE_IDLER UNIT=%d LGATE=<n> POSITION=<pos>%s"
+            " to calibrate idler for local gates: %s"
+            % (self.mmu_unit.unit_index, " (or RESET=1 for CAD defaults)" if has_cad else "", lgate_str)
         ]
 
 
@@ -194,6 +212,8 @@ class LinearSelectorIdler:
         self._disengaged_gate = self.mmu_unit.num_gates
         self.active_gate = -1
         self.is_homed = False
+        self.homing_count = 0 # Successful homings, lets callers detect a homing they triggered
+        self.homing_failed = False # Last homing attempt failed (see idler_up)
 
         # Load the idler stepper + its TMC (mirrors LinearSelector.__init__)
         idler_stepper_name = self.mmu_unit.config.get('idler_stepper')
@@ -238,6 +258,50 @@ class LinearSelectorIdler:
 
         if not self.idler_touch:
             self.mmu.log_error("No idler 'touch' endstop defined. Idler cannot be homed!")
+        self._check_homing_range()
+
+        # Skipped (uncalibrated) idler moves are expected while booting; afterwards they
+        # are reported once per local gate so the gear never turns silently without grip
+        self._booted = False
+        self._warned_uncalibrated = set()
+        self.printer.register_event_handler("mmu:bootup", self._handle_mmu_bootup)
+
+
+    def _handle_mmu_bootup(self):
+        self._booted = True
+
+
+    def _check_homing_range(self):
+        """
+        idler_homing_range only works if the homing search covers the whole stroke,
+        otherwise homing from the far end can never reach the endstop.
+        """
+        homing_range = self.p.idler_homing_range
+        if homing_range <= 0 or not self.idler_touch:
+            return
+        needed = homing_range + self.p.idler_homing_tolerance
+        search = self._homing_search_distance()
+        if search <= needed:
+            raise self.config.error(
+                "Idler homing search distance (%.1fmm, homing_move_dist in [mmu_stepper %s]) must be greater"
+                " than idler_homing_range + idler_homing_tolerance (%.1fmm)"
+                % (search, self.idler_stepper.get_name(), needed)
+            )
+
+
+    def _homing_search_distance(self):
+        """Length of the homing move, computed exactly as MmuStepper.do_home_rail() does."""
+        rail = self.idler_stepper.rail
+        position_min, position_max = rail.get_range()
+        hi = rail.get_homing_info()
+        homepos = hi.position_endstop
+        if hi.positive_dir:
+            forcepos = homepos - 1.5 * (homepos - position_min)
+        else:
+            forcepos = homepos + 1.5 * (position_max - homepos)
+        if forcepos == homepos:
+            return hi.move_dist or 0.
+        return abs(forcepos - homepos)
 
 
     def handle_ready(self):
@@ -269,7 +333,7 @@ class LinearSelectorIdler:
                 self.mmu.log_always("Idler offsets not found in mmu_vars.cfg. Using CAD defaults: %s" % defaults)
                 self.idler_offsets = defaults
             else:
-                self.mmu.log_always("Warning: Idler offsets not found in mmu_vars.cfg. Probably not calibrated")
+                self.mmu.log_always("Warning: Idler offsets not found in mmu_vars.cfg. Probably not calibrated (use MMU_CALIBRATE_IDLER)")
                 self.idler_offsets = [-1] * (self.mmu_unit.num_gates + 1)
         self.var_manager.set(VARS_MMU_IDLER_OFFSETS, self.idler_offsets, namespace=self.mmu_unit.name)
 
@@ -287,6 +351,7 @@ class LinearSelectorIdler:
         if self.mmu_unit.manages_gate(self.mmu.gate_selected):
             lgate = self.mmu_unit.local_gate(self.mmu.gate_selected)
             if self.active_gate == lgate: return
+            if self._skip_uncalibrated(lgate): return
             self.mmu.log_trace("Setting idler to grip position for gate %d" % self.mmu.gate_selected)
 
             if buzz_gear and self.p.idler_buzz_gear_on_down > 0:
@@ -311,6 +376,7 @@ class LinearSelectorIdler:
         """Disengage idler so the selector can move freely."""
         if self.mmu._is_running_test: return # Save idler while testing
         if self.active_gate == self._disengaged_gate: return
+        if self._skip_uncalibrated(self._disengaged_gate): return
         self.mmu.log_trace("Setting idler to disengaged (move) position")
         # Selector and idler share the same MCU -- wait for selector to finish
         # before starting idler move to avoid MCU move queue overflow
@@ -328,6 +394,12 @@ class LinearSelectorIdler:
             lgate = self._disengaged_gate
         if self.active_gate == lgate:
             return 0. # Already at correct position
+        if not self.is_homed and self.homing_failed:
+            # Don't retry a failed homing just to release (e.g. from MMU error handling);
+            # the next grip or MMU_HOME homes again and reports any problem
+            self.mmu.log_debug("Idler not homed after failed homing, skipping release move")
+            return 0.
+        if self._skip_uncalibrated(lgate): return 0.
         self.mmu.log_trace("Setting idler to release position for gate %d" % gate)
         # Selector and idler share the same MCU -- wait for selector to finish
         # before starting idler move to avoid MCU move queue overflow
@@ -369,18 +441,67 @@ class LinearSelectorIdler:
 
 
     def home(self):
-        """Home the idler rail using stallguard 'touch' endstop."""
+        """
+        Home the idler rail using stallguard 'touch' endstop.
+
+        With idler_homing_range > 0 the idler first moves away from the endstop so the
+        homing move covers the full range (see _move_away_from_endstop), and the homing
+        travel is then checked against it, so an early StallGuard trigger is rejected
+        instead of silently shifting every gate position.
+        """
         if not self.idler_touch:
             raise MmuError("Idler cannot be homed because no idler 'touch' endstop is defined")
+        homing_range = self.p.idler_homing_range
+        tolerance = self.p.idler_homing_tolerance
         with self.mmu.wrap_action(ACTION_HOMING):
             self.mmu.log_info("Homing MMU Idler...")
+            was_homed = self.is_homed
+            self.is_homed = False
+            self.homing_failed = True
             self.mmu.movequeue_wait()
             try:
-                self.idler_stepper.do_home_rail()
-                self.is_homed = True
-                self.mmu.log_info("Homed MMU Idler...")
-            except Exception as e:  # Homing failed
-                raise MmuError("Homing idler failed. Klipper reports: %s" % str(e))
+                try:
+                    if homing_range > 0:
+                        self._move_away_from_endstop(homing_range + tolerance, was_homed)
+                    traveled = abs(self.idler_stepper.do_home_rail())
+                except Exception as e:  # Homing failed
+                    raise MmuError("Homing idler failed. Klipper reports: %s" % str(e))
+
+                if homing_range > 0 and traveled < homing_range - tolerance:
+                    raise MmuError(
+                        "Idler homing triggered after %.1fmm, expected about %.1fmm: StallGuard false trigger"
+                        " or obstruction. Tune driver_SGT in [tmc2130 mmu_stepper %s] or check idler_homing_range"
+                        % (traveled, homing_range, self.idler_stepper.get_name())
+                    )
+            finally:
+                self.reinit() # Idler has moved: at its endstop on success, unknown on failure
+            self.is_homed = True
+            self.homing_failed = False
+            self.homing_count += 1
+            self.mmu.log_info("Homed MMU Idler...")
+            self.mmu.log_debug("Idler homing move measured %.1fmm" % traveled)
+
+
+    def _move_away_from_endstop(self, distance, position_known):
+        """
+        Plain move away from the homing endstop at homing speed, so that the homing move
+        that follows covers at least `distance`. Deliberately not stopped by an endstop.
+
+        With a known position (idler homed) only the missing part is moved, so an idler
+        already near the far end does not grind against the hard stop. Otherwise the full
+        distance is moved blind: on the MMU2S it may run into the far hard stop and skip a
+        few steps, exactly like the stock Prusa firmware does.
+        """
+        hi = self.idler_stepper.rail.get_homing_info()
+        if position_known:
+            distance -= abs(self.idler_stepper.commanded_pos - hi.position_endstop)
+        if distance <= 0:
+            return
+        direction = -1. if hi.positive_dir else 1.
+        target = self.idler_stepper.commanded_pos + direction * distance
+        self.mmu.log_trace("IDLER MOVE AWAY: distance=%.1f, speed=%.1f" % (distance, hi.speed))
+        self.idler_stepper.do_move(target, hi.speed, self.p.selector_accel)
+        self.mmu.movequeue_wait()
 
 
     def reinit(self):
@@ -420,6 +541,24 @@ class LinearSelectorIdler:
 
 
     # Internal Implementation --------------------------------------------------
+
+    def _skip_uncalibrated(self, lgate):
+        """
+        True when an automatic grip change must be skipped because the idler position
+        for lgate is not calibrated yet (e.g. a fresh MMU2S, which has no CAD offsets).
+        Not an error: the calibration hints already tell the user what to do, and gate
+        selection is blocked until the unit is calibrated. Explicit moves (MMU_IDLER)
+        call _set_idler_to_gate() directly and still report the missing position.
+        """
+        if 0 <= lgate < len(self.idler_offsets) and self.idler_offsets[lgate] < 0:
+            msg = "Idler position for local gate %d on %s not calibrated, skipping idler move. Use MMU_CALIBRATE_IDLER" % (lgate, self.mmu_unit.name)
+            if self._booted and lgate not in self._warned_uncalibrated:
+                self._warned_uncalibrated.add(lgate)
+                self.mmu.log_warning(msg)
+            else:
+                self.mmu.log_debug(msg)
+            return True
+        return False
 
     def _set_idler_to_gate(self, lgate):
         """
@@ -625,11 +764,14 @@ class MmuIdlerCommand(BaseCommand):
             if not idler.is_homed:
                 self.mmu.log_error("Idler not homed")
                 return
-            idler._set_idler_to_gate(idler._disengaged_gate)
+            # The disengaged position may still be uncalibrated: this is how it gets found
+            if not idler._skip_uncalibrated(idler._disengaged_gate):
+                idler._set_idler_to_gate(idler._disengaged_gate)
             speed = idler.p.selector_move_speed
             accel = idler.p.selector_accel
             idler.idler_stepper.do_move(position, speed, accel)
             idler.mmu.movequeue_wait()
+            idler.reinit() # Arbitrary position: not at any known gate
             mmu.log_always(f"Idler moved to {position:.1f}mm")
         else:
             mmu.log_always(f"Current idler position: {idler.idler_stepper.commanded_pos:.1f}mm")

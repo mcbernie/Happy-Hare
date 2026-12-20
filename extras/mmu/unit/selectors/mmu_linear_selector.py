@@ -137,6 +137,11 @@ class LinearSelectorParameters(TunableParametersBase):
                 # Verified lane-by-lane on the live MMU3.
                 'cad_idler_offsets': [19.7, 15.3, 10.9, 6.4, 2.0, 23.5],
             })
+            if version < 3.0:
+                # MMU2S: same selector geometry, but the idler homes against a hard
+                # stop instead of the MMU3's silicone stop, so the MMU3 idler offsets
+                # do not apply. No CAD fallback: calibrate with MMU_CALIBRATE_IDLER.
+                cad['cad_idler_offsets'] = [-1.0] * (self._selector.mmu_unit.num_gates + 1)
 
         return cad
 

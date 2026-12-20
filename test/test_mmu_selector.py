@@ -801,10 +801,66 @@ class TestPrusaIdlerSelector(SelectorTestCase):
         self.assertEqual(vpin._bit_num, 4)   # Idler DIR is SR bit 4
         self.assertEqual(vpin._invert, 0)    # config says mmu_sr:4 (no inversion)
 
+        idler._set_idler_to_gate(0)   # start at 0: MMU_HOME's reselect may have parked it
         idler._set_idler_to_gate(2)   # 0 -> 16: forward, dir 0 -> physical 0
         self.assertEqual((sr.state >> 4) & 1, 0)
         idler._set_idler_to_gate(0)   # 16 -> 0: backward, dir 1 -> physical 1
         self.assertEqual((sr.state >> 4) & 1, 1)
+
+
+    def count_idler_homings(self):
+        """Count idler rail homings from now on (cleaned up with the test)."""
+        from unittest import mock
+        stepper = self.idler().idler_stepper
+        real_home = stepper.do_home_rail
+        count = [0]
+
+        def do_home_rail(*args, **kwargs):
+            count[0] += 1
+            return real_home(*args, **kwargs)
+
+        patcher = mock.patch.object(stepper, 'do_home_rail', do_home_rail)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return count
+
+    def test_mmu_home_homes_an_unhomed_idler_exactly_once(self):
+        """
+        The selector homing parks the idler first (filament_hold_move). When the idler was
+        homed after the selector, that park homed it once and MMU_HOME a second time.
+        """
+        self.selector('unit0').disable_motors()        # e.g. MMU_MOTORS_OFF: nothing homed
+        count = self.count_idler_homings()
+        self.hh.run_gcode('MMU_HOME UNIT=0')
+        self.assertEqual(self.hh.errors, [])
+        self.assertEqual(count[0], 1)
+        self.assertTrue(self.idler().is_homed)
+
+    def test_mmu_home_rehomes_an_already_homed_idler(self):
+        """An explicit MMU_HOME still homes the idler, even when it is already homed."""
+        count = self.count_idler_homings()
+        self.hh.run_gcode('MMU_HOME UNIT=0')
+        self.assertEqual(count[0], 1)
+
+    def test_mmu_idler_home_always_homes(self):
+        count = self.count_idler_homings()
+        self.hh.run_gcode('MMU_IDLER UNIT=0 HOME=1')
+        self.assertEqual(count[0], 1)
+
+    def test_idler_state_matches_its_position_after_homing(self):
+        """
+        A homed idler sits at its endstop, not at any gate. Homing used to keep the old
+        active_gate (the disengaged position), so the next filament_hold_move() was skipped
+        as "already there" while the idler was still at the endstop.
+        """
+        idler, axis = self.idler(), self.idler_axis()
+        self.hh.mmu.mmu_unit(0).selector.filament_hold_move()
+        idler.home()
+        self.assertEqual(idler.active_gate, -1)
+        self.assertAlmostEqual(axis.carriage, 0.0, places=3)
+        self.hh.mmu.mmu_unit(0).selector.filament_hold_move()
+        self.assertAlmostEqual(axis.carriage, idler.idler_offsets[5], places=3)
+        self.assertEqual(idler.get_filament_grip_state(), FILAMENT_RELEASE_STATE)
 
 
 class TestPrusaSelectorCalibrationState(unittest.TestCase):
@@ -948,6 +1004,300 @@ class TestPrusaSelectorCalibrationState(unittest.TestCase):
         errors = self.errors_text()
         self.assertIn('MMU_CALIBRATE_SELECTOR to calibrate selector for gates: 2', errors)
         self.assertNotIn('MMU_CALIBRATE_IDLER', errors)
+
+
+def prusa_session(options, calibrate=False, pre_bootup=None):
+    """
+    A booted prusa_mmu3 session with extra config options applied to the rendered config,
+    as {(section, option): value}. pre_bootup(hh), if given, runs before bootup homes
+    anything. Lets a test model the MMU2S (version 2.0) or set idler
+    parameters before Happy Hare reads them, without needing a dedicated profile.
+    """
+    from unittest import mock
+    from test.hh import cfg as cfg_mod
+    real_assemble = cfg_mod.assemble
+
+    def assemble(*args, **kwargs):
+        fileconfig = real_assemble(*args, **kwargs)
+        for (section, option), value in options.items():
+            fileconfig.set(section, option, value)
+        return fileconfig
+
+    hh = session('prusa_mmu3')
+    with mock.patch.object(cfg_mod, 'assemble', assemble):
+        hh.boot(calibrate=calibrate, pre_bootup=(lambda: pre_bootup(hh)) if pre_bootup else None)
+    return hh
+
+
+class TestPrusaMmu2sCadDefaults(unittest.TestCase):
+    """
+    MMU2S (vendor Prusa, version < 3.0): same selector geometry as the MMU3, but its idler
+    homes against a hard stop, so the MMU3 CAD idler offsets would be wrong. There is no
+    idler CAD fallback; the idler stays uncalibrated until MMU_CALIBRATE_IDLER.
+    """
+
+    def tearDown(self):
+        self.hh.close()
+
+    def boot(self, version):
+        self.hh = prusa_session({} if version is None else {('mmu_unit unit0', 'version'): version})
+        self.unit = self.hh.mmu.mmu_unit(0)
+        self.selector = self.unit.selector
+
+    def test_mmu2s_has_no_cad_idler_offsets(self):
+        self.boot('2.0')
+        self.assertEqual(self.unit.mmu_version, 2.0)
+        self.assertEqual(self.selector.p.cad_idler_offsets, [-1.0] * 6)
+        self.assertEqual(self.selector.idler.idler_offsets, [-1] * 6)
+        self.assertFalse(self.selector.idler.offsets_complete())
+
+    def test_mmu2s_keeps_the_mmu3_selector_geometry(self):
+        self.boot('2.0')
+        self.assertEqual(self.selector.p.cad_gate0_pos, 18.0)
+        self.assertEqual(self.selector.p.cad_gate_width, 14.0)
+        self.assertEqual(self.selector.p.cad_last_gate_offset, 2.0)
+
+    def test_mmu2s_hint_points_to_mmu_calibrate_idler_without_reset(self):
+        """RESET=1 would only restore -1 placeholders on the MMU2S, so it is not offered."""
+        self.boot('2.0')
+        hints = "\n".join(self.selector.get_calibration_hints(list(range(5))))
+        self.assertIn('MMU_CALIBRATE_IDLER UNIT=0', hints)
+        self.assertIn('local gates: 0,1,2,3,4,5 (disengaged)', hints)
+        self.assertNotIn('RESET=1', hints)
+
+    def test_uncalibrated_mmu2s_boots_without_errors(self):
+        """Bootup releases the filament; with no idler offsets that must not be an error."""
+        self.boot('2.0')
+        self.assertEqual(self.hh.errors, [])
+        self.assertTrue(self.hh.fired('mmu:bootup'))
+
+    def idler_axis(self):
+        for axis in self.hh.printer.harness_selectors:
+            if getattr(axis, 'idler', None) is not None:
+                return axis
+        self.fail('no idler axis published')
+
+    def test_skipped_idler_moves_warn_once_after_bootup(self):
+        """
+        Bootup stays quiet, but afterwards a skipped (uncalibrated) idler move is visible:
+        commands like MMU_TEST_GRIP are not gated by calibration and would otherwise turn
+        the gear without grip silently.
+        """
+        self.boot('2.0')
+        console = lambda: "\n".join(self.hh.gcode.console)
+        self.assertNotIn('skipping idler move', console())
+        self.selector.filament_hold_move()
+        self.assertEqual(console().count('local gate 5 on unit0 not calibrated, skipping idler move. Use MMU_CALIBRATE_IDLER'), 1)
+        self.selector.idler.active_gate = -1           # force another attempt
+        self.selector.filament_hold_move()
+        self.assertEqual(console().count('skipping idler move'), 1)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_explicit_move_to_an_uncalibrated_gate_is_reported(self):
+        self.boot('2.0')
+        self.hh.run_gcode('MMU_IDLER UNIT=0 HOME=1')
+        self.hh.run_gcode('MMU_IDLER UNIT=0 GATE=1')
+        self.assertIn('Idler position for gate 1 is not calibrated', "\n".join(self.hh.errors))
+
+    def test_idler_position_moves_work_while_uncalibrated(self):
+        """MMU_IDLER POSITION= is how the MMU2S idler positions are found for calibration."""
+        self.boot('2.0')
+        self.hh.run_gcode('MMU_IDLER UNIT=0 HOME=1')
+        self.hh.run_gcode('MMU_IDLER UNIT=0 POSITION=10.0')
+        self.assertEqual(self.hh.errors, [])
+        self.assertAlmostEqual(self.idler_axis().carriage, 10.0, places=3)
+        self.assertEqual(self.selector.idler.active_gate, -1)
+
+    def test_mmu3_still_falls_back_to_cad_idler_offsets(self):
+        self.boot(None)
+        self.assertEqual(self.unit.mmu_version, 3.0)
+        self.assertEqual(self.selector.idler.idler_offsets, [19.7, 15.3, 10.9, 6.4, 2.0, 23.5])
+
+    def test_mmu3_hint_still_offers_reset_to_cad_defaults(self):
+        self.boot(None)
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=-1 SAVE=0')
+        hints = "\n".join(self.selector.get_calibration_hints(list(range(5))))
+        self.assertIn('RESET=1 for CAD defaults', hints)
+        self.assertIn('local gates: 2', hints)
+
+
+class TestIdlerHomingRangeValidation(unittest.TestCase):
+    """A homing search shorter than the stroke could never home from the far end."""
+
+    def test_search_distance_must_exceed_range_plus_tolerance(self):
+        from unittest import mock
+        from test.hh import cfg as cfg_mod
+        real_assemble = cfg_mod.assemble
+
+        def assemble(*args, **kwargs):
+            fileconfig = real_assemble(*args, **kwargs)
+            fileconfig.set('mmu_unit_parameters unit0', 'idler_homing_range', '39.0')
+            fileconfig.set('mmu_stepper unit0_idler', 'homing_move_dist', '40.0')
+            return fileconfig
+
+        hh = session('prusa_mmu3')
+        self.addCleanup(hh.close)
+        with mock.patch.object(cfg_mod, 'assemble', assemble):
+            with self.assertRaises(Exception) as cm:
+                hh.boot()
+        self.assertIn('must be greater than idler_homing_range + idler_homing_tolerance (41.0mm)',
+                      str(cm.exception))
+
+
+class TestIdlerHomingRange(unittest.TestCase):
+    """
+    idler_homing_range > 0 (MMU2S): move away from the endstop by range + tolerance, home,
+    and reject a homing move shorter than range - tolerance (StallGuard false trigger).
+    Range 0 keeps the original single homing move.
+
+    The idler axis gets a far hard stop at RANGE, as on the MMU2S: the away move runs into
+    it (the extra tolerance is lost to skipped steps) and a correct homing measures RANGE.
+    """
+
+    RANGE = 25.0
+    TOLERANCE = 2.0
+
+    def tearDown(self):
+        self.hh.close()
+
+    def boot(self, homing_range):
+        self.hh = prusa_session({
+            ('mmu_unit_parameters unit0', 'idler_homing_range'): str(homing_range),
+            ('mmu_unit_parameters unit0', 'idler_homing_tolerance'): str(self.TOLERANCE),
+        }, calibrate=True, pre_bootup=self.add_far_hard_stop)
+        self.assertEqual(self.hh.errors, [], 'bootup was not clean')
+        self.idler = self.hh.mmu.mmu_unit(0).selector.idler
+        self.assertEqual(self.idler.p.idler_homing_range, homing_range)
+        self.hh.run_gcode('MMU_HOME UNIT=0')
+        self.assertEqual(self.hh.errors, [], 'homing was not clean')
+
+    def idler_axis(self, hh=None):
+        for axis in (hh or self.hh).printer.harness_selectors:
+            if getattr(axis, 'idler', None) is not None:
+                return axis
+        self.fail('no idler axis published for prusa_mmu3')
+
+    def add_far_hard_stop(self, hh):
+        """Before bootup homes the idler: hard stop at RANGE, carriage powered on against it."""
+        axis = self.idler_axis(hh)
+        axis.travel_max = self.RANGE
+        axis.place(axis.carriage)
+
+    def record_motion(self):
+        """Record idler plain moves and rail homings, in order."""
+        from unittest import mock
+        stepper = self.idler.idler_stepper
+        calls = []
+        real_move, real_home = stepper.do_move, stepper.do_home_rail
+
+        def do_move(pos, *args, **kwargs):
+            calls.append(('move', pos - stepper.commanded_pos))
+            return real_move(pos, *args, **kwargs)
+
+        def do_home_rail(*args, **kwargs):
+            traveled = real_home(*args, **kwargs)
+            calls.append(('home', abs(traveled)))
+            return traveled
+
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(stepper, 'do_move', do_move).start()
+        mock.patch.object(stepper, 'do_home_rail', do_home_rail).start()
+        return calls
+
+    def test_homing_moves_away_by_the_full_range_then_homes(self):
+        """Position unknown (motors were off): the full away stroke is moved blind."""
+        self.boot(self.RANGE)
+        self.idler.disable_motors()
+        calls = self.record_motion()
+        self.idler.home()
+        self.assertEqual([c[0] for c in calls], ['move', 'home'])
+        # Commanded away move is positive (home is at 0) and overshoots by the tolerance...
+        self.assertAlmostEqual(calls[0][1], self.RANGE + self.TOLERANCE, places=3)
+        # ...but the hard stop limits the travel the homing move then measures
+        self.assertAlmostEqual(calls[1][1], self.RANGE, delta=0.05)  # whole microsteps
+        self.assertTrue(self.idler.is_homed)
+        self.assertAlmostEqual(self.idler_axis().carriage, 0.0, places=3)
+
+    def test_mmu_home_moves_away_and_homes_only_once(self):
+        """Two away moves against the hard stop per MMU_HOME would be pointless wear."""
+        self.boot(self.RANGE)
+        self.hh.mmu.mmu_unit(0).selector.disable_motors()
+        calls = self.record_motion()
+        self.hh.run_gcode('MMU_HOME UNIT=0')
+        self.assertEqual(self.hh.errors, [])
+        away = self.RANGE + self.TOLERANCE
+        self.assertEqual([c[0] for c in calls].count('home'), 1)
+        self.assertEqual(sum(1 for c in calls if c[0] == 'move' and abs(c[1] - away) < 1e-3), 1)
+        self.assertTrue(self.idler.is_homed)
+
+    def test_a_homed_idler_only_moves_the_missing_distance(self):
+        """Known position: no grinding against the far hard stop for the full stroke."""
+        self.boot(self.RANGE)
+        self.idler.home()       # at the endstop: seeded disengaged offset lies past this stop
+        self.idler.idler_stepper.do_move(20.0, 20., 800.)
+        calls = self.record_motion()
+        self.idler.home()
+        self.assertEqual([c[0] for c in calls], ['move', 'home'])
+        self.assertAlmostEqual(calls[0][1], self.RANGE + self.TOLERANCE - 20.0, places=3)
+        self.assertAlmostEqual(calls[1][1], self.RANGE, delta=0.05)
+        self.assertTrue(self.idler.is_homed)
+
+    def test_a_homed_idler_at_the_far_end_does_not_move_away(self):
+        self.boot(self.RANGE)
+        self.idler.home()       # at the endstop: seeded disengaged offset lies past this stop
+        self.idler.idler_stepper.do_move(self.RANGE + self.TOLERANCE, 20., 800.)
+        calls = self.record_motion()
+        self.idler.home()
+        self.assertEqual([c[0] for c in calls], ['home'])
+        self.assertAlmostEqual(calls[0][1], self.RANGE, delta=0.05)  # physically at the stop
+        self.assertTrue(self.idler.is_homed)
+
+    def test_a_failed_homing_forgets_the_gripped_gate(self):
+        """
+        The idler has moved, so it no longer grips the old gate. Keeping active_gate made
+        a later idler_down() for that gate a no-op while the idler did not grip.
+        """
+        self.boot(self.RANGE)
+        self.idler._set_idler_to_gate(1)
+        self.assertEqual(self.idler.active_gate, 1)
+        self.idler_axis().home_position = lambda: 15.0
+        with self.assertRaises(Exception):
+            self.idler.home()
+        self.assertEqual(self.idler.active_gate, -1)
+        self.assertNotEqual(self.idler.get_filament_grip_state(), FILAMENT_DRIVE_STATE)
+
+    def test_a_short_homing_move_is_rejected(self):
+        """A StallGuard trigger well before the stop must not be accepted as home."""
+        self.boot(self.RANGE)
+        axis = self.idler_axis()
+        axis.home_position = lambda: 15.0            # triggers 10mm into a 25mm homing move
+        with self.assertRaises(Exception) as cm:
+            self.idler.home()
+        self.assertIn('Idler homing triggered after 10.0mm, expected about 25.0mm', str(cm.exception))
+        self.assertIn('driver_SGT', str(cm.exception))
+        self.assertFalse(self.idler.is_homed)
+
+    def test_a_short_homing_move_fails_mmu_home(self):
+        self.boot(self.RANGE)
+        self.idler_axis().home_position = lambda: 15.0
+        self.hh.run_gcode('MMU_HOME UNIT=0')
+        self.assertIn('Idler homing triggered after', "\n".join(self.hh.errors))
+        self.assertFalse(self.idler.is_homed)
+
+    def test_disabled_range_homes_with_a_single_move(self):
+        self.boot(0.0)
+        calls = self.record_motion()
+        self.idler.home()
+        self.assertEqual([c[0] for c in calls], ['home'])
+        self.assertTrue(self.idler.is_homed)
+
+    def test_disabled_range_accepts_a_short_homing_move(self):
+        """Without a range there is nothing to check against: the old behaviour."""
+        self.boot(0.0)
+        self.idler._set_idler_to_gate(5)              # leave home, out to the far stop
+        self.idler_axis().home_position = lambda: 15.0
+        self.idler.home()
+        self.assertTrue(self.idler.is_homed)
 
 
 class TestMultiUnitSelectors(SelectorTestCase):
