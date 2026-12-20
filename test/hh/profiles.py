@@ -660,6 +660,13 @@ PRUSA_MMU3 = Profile(
     syms={'MMU_TYPE_PRUSA_MMU3_3_0': True},
     description='Prusa MMU3 - Type A, LinearIdlerSelector, 5 gates, SHR16 shift register')
 
+# Prusa MMU2S - same board/selector/idler barrel as the MMU3 but the idler parks
+# against a hard stop, so idler homing is plausibility-checked (idler_homing_range).
+PRUSA_MMU2S = Profile(
+    'prusa_mmu2s',
+    syms={'MMU_TYPE_PRUSA_MMU2S_2_0': True},
+    description='Prusa MMU2S - Type A, LinearIdlerSelector, 5 gates, idler hard stop')
+
 # Appended to bootstrap.PRINTER_STUB by tests using the profile above. The TMC section is not
 # optional - MmuExtruderWrapper raises without one for the extruder it is given.
 EXTRA_EXTRUDER_STUB = """
@@ -692,7 +699,7 @@ run_current: 0.6
 # thing. The buffered and dual-extruder ERCF variants below are registered for tests but are
 # deliberately absent: one is synthetic and the other needs EXTRA_EXTRUDER_STUB.
 CONSOLE_PROFILES = (ERCF_VVD, BOXTURTLE, TRADRACK, THREE_MS, CHAMELEON, PICO_MMU, MMX, KMS, QIDI,
-                    EMU, EMU_EBB, ENCODER, PRUSA_MMU3,
+                    EMU, EMU_EBB, ENCODER, PRUSA_MMU3, PRUSA_MMU2S,
                     NFC_SINGLE, NFC_PER_GATE, NFC_NEIGHBOR_CHECK, NFC_NEIGHBOR_EVICT,
                     NFC_GATE_CLEAR,
                     NFC_PN5180, NFC_PN5180_PER_GATE, NFC_PN532, NFC_PN532_SW_I2C,

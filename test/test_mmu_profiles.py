@@ -76,6 +76,8 @@ BOOTABLE = {
     'ercf_vvd': (13, 'LinearServoSelector'),
     # Prusa MMU3 - Type A, LinearIdlerSelector, SHR16 shift register stepper pins
     'prusa_mmu3': (5, 'LinearIdlerSelector'),
+    # Prusa MMU2S - MMU3 board/selector, idler hard stop (plausibility-checked homing)
+    'prusa_mmu2s': (5, 'LinearIdlerSelector'),
 }
 
 # Selector classes reached only through a non-first unit, so the BOOTABLE table above cannot
@@ -662,6 +664,66 @@ class TestEveryBootableProfile(unittest.TestCase):
                 prefix = '!' if expected_invert[name] else ''
                 self.assertEqual(hh.fileconfig.get(section, 'dir_sr_pin'),
                                  '%smmu_sr:%d' % (prefix, expected_bit[name]))
+
+    def test_prusa_mmu2s(self):
+        """
+        The MMU2S shares the MMU3's board, selector and idler barrel but parks the idler
+        against a hard stop. It must boot on the same TMC2130/shift register setup, with
+        plausibility-checked idler homing enabled (the harness models the far hard stop at
+        idler_homing_range) and a homing search just over the stop-to-stop travel.
+
+        Booted calibrated: version 2.0 has no CAD idler offsets, and the uncalibrated boot
+        is pinned separately (test_prusa_mmu2s_uncalibrated_boot_is_clean).
+        """
+        hh = session('prusa_mmu2s')
+        self.addCleanup(hh.close)
+        hh.boot(calibrate=True)
+        self.assertTrue(hh.fired('mmu:bootup'), 'prusa_mmu2s never reached bootup')
+        self.assertEqual(hh.errors, [], 'prusa_mmu2s booted with errors')
+        self.assertEqual(hh.mmu.num_gates, 5)
+        self.assertTrue(hh.mmu.mmu_unit(0).selector.idler.is_homed)
+        cfg = hh.fileconfig
+        unit_section = next(s for s in cfg.sections() if s.startswith('mmu_unit '))
+        self.assertEqual(cfg.get(unit_section, 'vendor'), 'Prusa')
+        self.assertEqual(cfg.get(unit_section, 'version'), '2.0')
+
+        params = next(s for s in cfg.sections() if s.startswith('mmu_unit_parameters'))
+        self.assertEqual(cfg.getfloat(params, 'idler_homing_range'), 25.5)
+        self.assertEqual(cfg.getfloat(params, 'idler_homing_tolerance'), 2.0)
+        self.assertEqual(cfg.getfloat('mmu_stepper unit0_idler', 'homing_move_dist'), 30.0)
+
+        # Same board: TMC2130s, SGT starting values and sense resistors as the MMU3
+        for name in ('gear', 'selector', 'idler'):
+            with self.subTest(tmc=name):
+                section = 'tmc2130 mmu_stepper unit0_%s' % name
+                self.assertEqual(cfg.getfloat(section, 'sense_resistor'), 0.110)
+        self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_idler', 'driver_SGT'), 10)
+        self.assertIn('mmu_sr', hh.printer.lookup_object('pins').chips)
+
+    def test_prusa_mmu2s_uncalibrated_boot_is_clean(self):
+        """
+        A fresh MMU2S (no CAD idler offsets for version 2.0, idler not yet calibrated)
+        must boot without errors: bootup must not try to move the idler to an
+        uncalibrated (disengaged) position. An uncalibrated machine only warns, like an
+        uncalibrated Tradrack does.
+        """
+        self._check('prusa_mmu2s')
+
+    def test_prusa_mmu3_keeps_its_idler_homing_defaults(self):
+        """
+        Adding the MMU2S must not change the MMU3: plausibility-checked homing stays
+        disabled (neutral 0.0), the homing search stays one full rotation and the idler
+        sense resistor keeps the previously hardcoded 0.110.
+        """
+        hh = self._check('prusa_mmu3')
+        cfg = hh.fileconfig
+        unit_section = next(s for s in cfg.sections() if s.startswith('mmu_unit '))
+        self.assertEqual(cfg.get(unit_section, 'version'), '3.0')
+        params = next(s for s in cfg.sections() if s.startswith('mmu_unit_parameters'))
+        self.assertEqual(cfg.getfloat(params, 'idler_homing_range'), 0.0)
+        self.assertEqual(cfg.getfloat(params, 'idler_homing_tolerance'), 2.0)
+        self.assertEqual(cfg.getfloat('mmu_stepper unit0_idler', 'homing_move_dist'), 40.0)
+        self.assertEqual(cfg.get('tmc2130 mmu_stepper unit0_idler', 'sense_resistor'), '0.110')
 
     def test_each_profile_reaches_a_determinate_filament_state(self):
         """

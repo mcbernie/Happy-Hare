@@ -307,6 +307,15 @@ class IdlerAxis(SelectorAxis):
     def __init__(self, unit, idler, stepper):
         self.idler = idler
         super().__init__(unit, idler.selector, stepper)
+        # A configured idler_homing_range (Prusa MMU2S) describes a far hard stop at that
+        # distance from home. Model it, or the plausibility-checked homing's back-off move
+        # runs past where the barrel physically stops and the homing search never trips.
+        # Range 0 (MMU3 default) leaves the far end unbounded as before.
+        params = getattr(idler, 'p', None)
+        homing_range = getattr(params, 'idler_homing_range', 0.) or 0.
+        if homing_range > 0:
+            self.travel_max = self.home_position() + homing_range
+            self.carriage = self._clamp(self.carriage)
 
     def nominal_gate_offsets(self):
         # The idler has no CAD geometry of its own. Leave the carriage where

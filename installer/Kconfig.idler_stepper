@@ -9,8 +9,11 @@
 #   PARAM_IDLER_FULL_STEPS_PER_ROTATION
 #   PARAM_IDLER_TMC
 #   PARAM_IDLER_SPI_BUS
+#   PARAM_IDLER_SENSE_RESISTOR
+#   PARAM_IDLER_HOMING_RANGE
+#   PARAM_IDLER_HOMING_TOLERANCE
 #
-# The idler is a stepper-driven filament grip barrel (e.g. Prusa MMU3)
+# The idler is a stepper-driven filament grip barrel (e.g. Prusa MMU3/MMU2S)
 # homed with stallguard "touch" on the TMC virtual endstop (mmu_idler_touch)
 
 
@@ -77,6 +80,12 @@ if MMU_HAS_IDLER
       help
         Only used when the idler TMC is a SPI chip (e.g. tmc2130)
 
+    config PARAM_IDLER_SENSE_RESISTOR
+      float "Idler TMC sense resistor       "
+      default 0.110
+      help
+        Current-sense resistor value used by the idler stepper driver.
+
     config PARAM_IDLER_DWELL
       float "Idler dwell time               "
       default 0.4
@@ -100,9 +109,29 @@ if MMU_HAS_IDLER
       float "Idler homing move distance     "
       default 40
       help
-        Distance to search for the idler home position. The MMU3 idler barrel
-        homes by driving against its mechanical stop (stallguard), so this
-        must be at least one full rotation.
+        Distance to search for the idler home position. The idler barrel
+        homes by driving against its mechanical stop (stallguard). MMU3:
+        one full rotation. With a hard stop (MMU2S) keep it just above the
+        stop-to-stop travel so a missed trigger only grinds briefly.
+
+    if LINEAR_IDLER_SELECTOR
+      config PARAM_IDLER_HOMING_RANGE
+        float "Idler homing range (0=off)     "
+        default 0.0
+        help
+          Expected stop-to-stop idler travel (mm) for plausibility-checked
+          homing: the idler first backs off this far (+ tolerance), then
+          homes and rejects a homing move shorter than range - tolerance
+          (StallGuard false trigger). 0 = disabled, single homing move.
+          Idler homing_move_dist must exceed range + tolerance.
+
+      config PARAM_IDLER_HOMING_TOLERANCE
+        float "Idler homing tolerance         "
+        default 2.0
+        help
+          Allowed shortfall (mm) of the homing move against
+          idler_homing_range before it is rejected as a false trigger.
+    endif
 
   endmenu
 endif

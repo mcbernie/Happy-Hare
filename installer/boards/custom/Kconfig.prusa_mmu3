@@ -1,5 +1,5 @@
 config BOARD_TYPE_PRUSA_MMU3_1_0
-  bool "Prusa MMU3 MCU"
+  bool "Prusa MMU2S/MMU3 MCU"
 
 if BOARD_TYPE_PRUSA_MMU3_1_0
   config PARAM_BOARD_TYPE
@@ -13,7 +13,7 @@ if BOARD_TYPE_PRUSA_MMU3_1_0
   endchoice
 
   # ------------------------------------------------------------------
-  # Prusa MMU3 fixed pinout
+  # Prusa MMU3 fixed pinout (identical on the MMU2S board)
   # The three TMC2130 steppers are on the hardware SPI bus (spi) with
   # individual CS pins. The MMU3 board has no spare GPIOs for DIR/ENABLE -
   # they all live on the SHR16 shift register (virtual pins mmu_sr:N), so
