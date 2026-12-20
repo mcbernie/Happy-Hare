@@ -8,12 +8,19 @@
 # This is used for the Prusa MMU3 which uses the SHR16 (two cascaded
 # 74HC595 shift registers) to control stepper direction and enable pins.
 #
-# The DATA and CLOCK pins are shared with the TMC2130 software SPI bus
-# (PB5/PC7 on the MMU3 ATMega32U4 board). To avoid Klipper's pin
-# collision check we bypass ppins.setup_pin for those two pins and
-# create raw MCU OIDs directly. Time separation ensures they never
-# conflict at runtime: SPI runs at config/startup, SR writes run
-# during moves.
+# On the MMU3 ATMega32U4 board the SHR16 is bitbanged on PB5 (DATA),
+# PB6 (LATCH) and PC7 (CLOCK). The TMC2130 drivers use the hardware SPI
+# bus (PB1/PB2/PB3), so these pins are not shared with the TMCs. All
+# three pins are driven through raw MCU OIDs (_RawDigitalOut) rather
+# than ppins.setup_pin so every SR command uses the same minclock=0
+# burst-send strategy (see _RawDigitalOut.set_digital).
+#
+# Initial state: every bit claimed by a virtual pin starts at that pin's
+# logical default (0 = inactive), i.e. an inverted pin starts physically
+# HIGH -- the same semantics as a normal Klipper digital_out. This matters
+# for the active-low stepper ENABLE bits: Klipper's stepper_enable never
+# calls setup_start_value, so without this the first SR write would drive
+# EN low and energize all drivers while Klipper believes they are off.
 #
 # SHR16 bit mapping for Prusa MMU3:
 #   Bit 0: Gear stepper DIR
@@ -60,10 +67,8 @@ class _RawDigitalOut:
     MCU digital output pin created via raw config commands, bypassing
     Klipper's PrinterPins registry entirely.
 
-    This is used for DATA and CLOCK pins that are physically shared with
-    the TMC2130 software SPI bus. Registering them via ppins.setup_pin
-    would flag a pin-reuse error; going through the MCU directly avoids
-    that check while still functioning identically at runtime.
+    Used for the shift register's DATA, CLOCK and LATCH pins so their
+    commands can be sent as a minclock=0 burst (see set_digital).
     """
 
     def __init__(self, mcu, pin_name):
@@ -166,10 +171,17 @@ class ShiftRegisterBit:
     """
 
     def __init__(self, sr, bit_num, invert):
+        """Claim `bit_num` and set its physical state to the logical default.
+
+        The logical start value is 0 (inactive), so an inverted pin starts
+        physically HIGH -- matching Klipper's MCU_digital_out semantics.
+        Callers that need a different start value use setup_start_value().
+        """
         self._sr = sr
         self._bit_num = bit_num
         self._invert = invert
         self._start_value = 0
+        self.setup_start_value(0, 0)
 
     def get_mcu(self):
         return self._sr.mcu
@@ -179,6 +191,12 @@ class ShiftRegisterBit:
         pass
 
     def setup_start_value(self, start_value, shutdown_value):
+        """Set the bit's initial state (written by the first SR write).
+
+        Only updates the cached register state; no hardware write is queued.
+        shutdown_value is ignored -- the shift register cannot act on an
+        MCU shutdown.
+        """
         logical = int(not not start_value)
         physical = logical ^ self._invert
         self._start_value = physical
@@ -231,7 +249,9 @@ class ShiftRegister:
         num_regs = config.getint('num_registers', 1, minval=1, maxval=4)
         self.num_bits = num_regs * 8
 
-        # Initial state (all outputs low)
+        # Initial physical state: all outputs low. Bits claimed by a virtual
+        # pin are adjusted to the pin's logical default in ShiftRegisterBit
+        # (inverted pin -> physically high); unclaimed bits (LEDs) stay low.
         self.state = 0
         # End print_time of the most recently scheduled bitbang; used to
         # serialize writes so two overlapping bitbangs never send the MCU
@@ -259,11 +279,10 @@ class ShiftRegister:
         miso_pin_str = config.get('miso_pin', None)
         self._use_spi = miso_pin_str is not None
 
-        # DATA and CLOCK pins are shared with the TMC2130 software SPI bus
-        # (PB5 = MOSI, PC7 = SCLK on the MMU3 board). Allow multi-use so
-        # neither the shift register nor the TMC modules trigger a pin
-        # collision error. Then parse without registering and create raw
-        # MCU OIDs to drive the pins at runtime.
+        # DATA and CLOCK (PB5 / PC7 on the MMU3 board) are parsed without
+        # registering them and driven via raw MCU OIDs. They are marked
+        # multi-use so a config that also references them (e.g. as the
+        # software-SPI MOSI/SCLK below) does not trip the pin collision check.
         data_pin_str  = config.get('data_pin')
         clock_pin_str = config.get('clock_pin')
         ppins.allow_multi_use_pin(data_pin_str)
@@ -273,7 +292,7 @@ class ShiftRegister:
         clock_params = ppins.parse_pin(clock_pin_str)
         self.mcu = data_params['chip']
 
-        self._data_pin_name  = data_params['pin']   # e.g. 'PB5' — exposed for stepper.py placeholder
+        self._data_pin_name  = data_params['pin']   # e.g. 'PB5'
         self._clock_pin_name = clock_params['pin']   # e.g. 'PC7'
         if self._use_spi:
             # DATA/CLOCK are driven by the software SPI bus; no raw pins.
@@ -315,8 +334,8 @@ class ShiftRegister:
         time have elapsed. By then Klipper's clock sync has converged to
         within <1ms, so a 100ms lead time is ample.
 
-        NOTE: TMC2130 software SPI init completes in the first few seconds,
-        so the 30s delay also cleanly avoids the SPI/SR race condition.
+        NOTE: the TMC2130 drivers' SPI init also completes in the first few
+        seconds, so the first SR write never overlaps that startup traffic.
         """
         reactor = self.printer.get_reactor()
         reactor.register_timer(self._delayed_sr_write, reactor.monotonic() + 30.0)
