@@ -206,6 +206,51 @@ class TestGateMap(RunoutFilterTestCase):
         self.assertTrue(any('cannot be read' in error for error in self.hh.errors))
 
 
+class TestExtruderRunoutDiagnosis(unittest.TestCase):
+    """
+    The extruder sensor reporting a runout while the MMU sensors upstream still see
+    filament cannot be an empty spool (its tail would empty the MMU sensors first). On a
+    real MMU2S (shared exit sensor + extruder sensor at the drive gears) this was a
+    flickering extruder sensor, reported as a plain "runout".
+    """
+
+    def setUp(self):
+        from test.test_mmu_selector import prusa_session
+        self.hh = prusa_session({
+            ('mmu_unit unit0', 'version'): '2.0',
+            ('mmu_toolhead default', 'extruder_switch_pin'): '!PK0',
+        })
+        self.assertEqual(self.hh.errors, [], 'bootup was not clean')
+        self.mmu = self.hh.mmu
+        self.runouts = []
+        self.mmu._runout = lambda **kwargs: self.runouts.append(kwargs)
+
+    def tearDown(self):
+        self.hh.close()
+
+    def set_sensor_state(self, name, present):
+        self.hh.sensor(name).sensor.runout_helper.filament_present = bool(present)
+
+    def extruder_runout(self, shared_exit_present):
+        self.mmu._set_gate_selected(0)
+        self.set_sensor_state('unit0:mmu_shared_exit', shared_exit_present)
+        self.set_sensor_state('default:extruder', False)
+        self.hh.run_gcode(RUNOUT_CMD % (self.hh.reactor.monotonic(), 'default:extruder'))
+        return "\n".join(self.hh.errors)
+
+    def test_upstream_filament_points_to_a_break_or_flicker(self):
+        errors = self.extruder_runout(shared_exit_present=True)
+        self.assertIn('likely a filament break', errors)
+        self.assertIn('mmu_shared_exit', errors)
+        self.assertEqual(self.runouts, [], 'must never start endless spool')
+
+    def test_empty_upstream_is_a_plain_runout(self):
+        errors = self.extruder_runout(shared_exit_present=False)
+        self.assertIn('Filament runout occurred at extruder', errors)
+        self.assertNotIn('filament break', errors)
+        self.assertEqual(self.runouts, [])
+
+
 class TestInsertRemoveHandlers(RunoutFilterTestCase):
 
     def run_insert(self, gate):

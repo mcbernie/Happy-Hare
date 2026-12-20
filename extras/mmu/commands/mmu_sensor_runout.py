@@ -135,7 +135,7 @@ class MmuSensorRunoutCommand(BaseCommand):
                         process_runout = True
 
                     elif sensor.startswith(SENSOR_EXTRUDER_ENTRY):
-                        raise MmuError("Filament runout occurred at extruder. Manual intervention is required")
+                        raise MmuError(self._extruder_runout_message())
 
                     # An idle lane emptying is normal (the user pulled the spool). The gate map
                     # was updated above if it was an entry sensor; there is nothing else to do
@@ -159,3 +159,25 @@ class MmuSensorRunoutCommand(BaseCommand):
 
         except MmuError as ee:
             mmu.handle_mmu_error(str(ee))
+
+
+    def _extruder_runout_message(self):
+        """
+        Explain a runout reported by the extruder entry sensor.
+
+        A spool running out empties the MMU sensors first, because the tail passes them
+        before it reaches the extruder. If a sensor upstream of the extruder still sees
+        filament, the filament broke in between (e.g. brittle PLA in the bowden) or the
+        extruder sensor flickered - and the user should look there instead of at the spool.
+        """
+        mmu = self.mmu
+        upstream = mmu.sensor_manager.get_sensors_before(FILAMENT_POS_END_BOWDEN, mmu.gate_selected)
+        still_present = [name for name, present in upstream.items() if present]
+        if not still_present:
+            return "Filament runout occurred at extruder. Manual intervention is required"
+        return (
+            "Filament lost at extruder while %s still detect%s filament: likely a filament break "
+            "between MMU and extruder or a flickering extruder sensor. Check the filament in the "
+            "bowden, then RESUME. Manual intervention is required"
+            % (", ".join(still_present), "s" if len(still_present) == 1 else "")
+        )
