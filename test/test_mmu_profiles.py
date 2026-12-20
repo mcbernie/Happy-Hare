@@ -701,7 +701,7 @@ class TestEveryBootableProfile(unittest.TestCase):
                 self.assertEqual(cfg.getfloat(section, 'sense_resistor'), 0.220)
                 self.assertEqual(cfg.getfloat(section, 'run_current'), run)
                 self.assertEqual(cfg.getfloat(section, 'hold_current'), hold)
-        self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_idler', 'driver_SGT'), 7)
+        self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_idler', 'driver_SGT'), 6)
         self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_selector', 'driver_SGT'), 12)
         self.assertIn('mmu_sr', hh.printer.lookup_object('pins').chips)
 

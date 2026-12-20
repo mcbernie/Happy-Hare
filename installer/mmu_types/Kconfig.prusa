@@ -85,11 +85,12 @@ if MMU_TYPE_PRUSA_MMU2S_2_0
     default 0.054		# MMU3 0.1 @ 0.110
 
   config PARAM_IDLER_SGT
-    default 7
+    default 6
     help
       Measured on a real MMU2S hard stop: 10 (the MMU3 silicone-stop
-      value) never triggered, 7 triggers reliably. False triggers are
-      caught by the idler_homing_range check.
+      value) never triggered, 7 sometimes ground against the home stop
+      before triggering, 6 stops cleanly at both stops. Its rare early
+      triggers are caught by the idler_homing_range check and retried.
 
   config PARAM_SELECTOR_SGT
     default 12
