@@ -688,7 +688,7 @@ class TestEveryBootableProfile(unittest.TestCase):
         self.assertEqual(cfg.get(unit_section, 'version'), '2.0')
 
         params = next(s for s in cfg.sections() if s.startswith('mmu_unit_parameters'))
-        self.assertEqual(cfg.getfloat(params, 'idler_homing_range'), 25.5)
+        self.assertEqual(cfg.getfloat(params, 'idler_homing_range'), 27.0)
         self.assertEqual(cfg.getfloat(params, 'idler_homing_tolerance'), 2.0)
         self.assertEqual(cfg.getfloat('mmu_stepper unit0_idler', 'homing_move_dist'), 30.0)
 
@@ -701,7 +701,8 @@ class TestEveryBootableProfile(unittest.TestCase):
                 self.assertEqual(cfg.getfloat(section, 'sense_resistor'), 0.220)
                 self.assertEqual(cfg.getfloat(section, 'run_current'), run)
                 self.assertEqual(cfg.getfloat(section, 'hold_current'), hold)
-        self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_idler', 'driver_SGT'), 10)
+        self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_idler', 'driver_SGT'), 7)
+        self.assertEqual(cfg.getint('tmc2130 mmu_stepper unit0_selector', 'driver_SGT'), 12)
         self.assertIn('mmu_sr', hh.printer.lookup_object('pins').chips)
 
     def test_prusa_mmu2s_uncalibrated_boot_is_clean(self):

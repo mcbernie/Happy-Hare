@@ -41,19 +41,20 @@ if MMU_TYPE_PRUSA_MMU2S_2_0
     default "2.0"
 
   config PARAM_IDLER_HOMING_RANGE
-    default 25.5
+    default 27.0
     help
-      Stop-to-stop idler travel: 25.5mm at rotation_distance 40 is
-      ~230deg (1mm = 9deg). The idler first backs off this far, then
-      homes; a homing move shorter than range - tolerance is rejected
-      as a StallGuard false trigger.
+      Stop-to-stop idler travel: 27.0mm at rotation_distance 40 is
+      ~243deg (1mm = 9deg). Measured on a real MMU2S: full stroke 27.2mm.
+      The idler first backs off this far, then homes; a homing move
+      shorter than range - tolerance is rejected as a StallGuard false
+      trigger.
 
   config PARAM_IDLER_HOMING_MOVE_DIST
     default 30
     help
-      ~270deg, just over the ~230deg stop-to-stop travel, so a missed
+      ~270deg, just over the ~243deg stop-to-stop travel, so a missed
       StallGuard trigger only grinds briefly against the hard stop.
-      Must exceed idler_homing_range + idler_homing_tolerance (27.5)
+      Must exceed idler_homing_range + idler_homing_tolerance (29.0)
       or homing fails with "No trigger after full movement".
 
   # Sense resistors: the board carries 0.22 Ohm (marking "R220", two per
@@ -84,11 +85,17 @@ if MMU_TYPE_PRUSA_MMU2S_2_0
     default 0.054		# MMU3 0.1 @ 0.110
 
   config PARAM_IDLER_SGT
-    default 10
+    default 7
     help
-      Starting value only: 10 was tuned on the MMU3's soft silicone
-      stop and must be re-tuned on the MMU2S hard stop. False triggers
-      are caught by the idler_homing_range check.
+      Measured on a real MMU2S hard stop: 10 (the MMU3 silicone-stop
+      value) never triggered, 7 triggers reliably. False triggers are
+      caught by the idler_homing_range check.
+
+  config PARAM_SELECTOR_SGT
+    default 12
+    help
+      Measured on a real MMU2S: the MMU3 value 15 ground noticeably at
+      the selector stop, 12 gives a clean double click.
 
   rsource "prusa/Kconfig.common"
 
