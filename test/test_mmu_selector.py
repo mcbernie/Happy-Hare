@@ -1340,6 +1340,26 @@ class TestIdlerHomingRange(unittest.TestCase):
         self.assertIn('driver_SGT', str(cm.exception))
         self.assertFalse(self.idler.is_homed)
 
+    def test_a_single_false_trigger_is_retried(self):
+        """
+        SGT 6 on a real MMU2S stopped cleanly at both hard stops but tripped early about once
+        in ten runs. One early trigger must not fail homing: the idler simply homes again.
+        """
+        self.boot(self.RANGE)
+        axis = self.idler_axis()
+        real_home_position = axis.home_position
+        attempts = []
+
+        def home_position():
+            attempts.append(1)
+            return 15.0 if len(attempts) == 1 else real_home_position()
+
+        axis.home_position = home_position
+        self.idler.home()
+        self.assertTrue(self.idler.is_homed)
+        self.assertEqual(self.hh.errors, [])
+        self.assertIn('retrying', "\n".join(self.hh.gcode.console + self.hh.gcode.raw))
+
     def test_a_short_homing_move_fails_mmu_home(self):
         self.boot(self.RANGE)
         self.idler_axis().home_position = lambda: 15.0

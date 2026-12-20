@@ -197,6 +197,7 @@ class LinearIdlerSelector(LinearSelector):
 class LinearSelectorIdler:
 
     STALLGUARD_SETTLE_TIME = 1.0 # s between two StallGuard homing moves (away, then home)
+    HOMING_ATTEMPTS = 2          # tries before an early StallGuard trigger is reported
 
     def __init__(self, config, mmu_unit, selector):
         self.config = config
@@ -461,14 +462,17 @@ class LinearSelectorIdler:
             self.homing_failed = True
             self.mmu.movequeue_wait()
             try:
-                try:
-                    if homing_range > 0:
-                        self._move_away_from_endstop(homing_range + tolerance)
-                    traveled = abs(self.idler_stepper.do_home_rail())
-                except Exception as e:  # Homing failed
-                    raise MmuError("Homing idler failed. Klipper reports: %s" % str(e))
-
-                if homing_range > 0 and traveled < homing_range - tolerance:
+                for attempt in range(1, self.HOMING_ATTEMPTS + 1):
+                    traveled = self._home_once(homing_range, tolerance)
+                    if homing_range <= 0 or traveled >= homing_range - tolerance:
+                        break
+                    if attempt < self.HOMING_ATTEMPTS:
+                        # A sporadic StallGuard false trigger (seen ~1 in 10 on a real MMU2S) is
+                        # unlikely to repeat; a real obstruction or bad SGT will fail again
+                        self.mmu.log_info(
+                            "Idler homing triggered early after %.1fmm, retrying..." % traveled
+                        )
+                        continue
                     raise MmuError(
                         "Idler homing triggered after %.1fmm, expected about %.1fmm: StallGuard false trigger"
                         " or obstruction. Tune driver_SGT in [tmc2130 mmu_stepper %s] or check idler_homing_range"
@@ -481,6 +485,19 @@ class LinearSelectorIdler:
             self.homing_count += 1
             self.mmu.log_info("Homed MMU Idler...")
             self.mmu.log_debug("Idler homing move measured %.1fmm" % traveled)
+
+
+    def _home_once(self, homing_range, tolerance):
+        """
+        One homing attempt: move away from the endstop (if a range is configured), then home.
+        Returns the distance the homing move traveled. Klipper homing errors become MmuError.
+        """
+        try:
+            if homing_range > 0:
+                self._move_away_from_endstop(homing_range + tolerance)
+            return abs(self.idler_stepper.do_home_rail())
+        except Exception as e:  # Homing failed
+            raise MmuError("Homing idler failed. Klipper reports: %s" % str(e))
 
 
     def _move_away_from_endstop(self, distance):
