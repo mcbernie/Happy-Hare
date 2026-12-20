@@ -1284,6 +1284,17 @@ class TestIdlerHomingRange(unittest.TestCase):
         self.assertIn('Idler homing triggered after', "\n".join(self.hh.errors))
         self.assertFalse(self.idler.is_homed)
 
+    def test_a_failed_mmu_idler_home_is_reported_not_an_internal_error(self):
+        """
+        MMU_IDLER HOME=1 used to let the MmuError escape: klipper reported an "Internal
+        error" and shut down, which also discarded live SET_TMC_FIELD tuning of the SGT.
+        """
+        self.boot(self.RANGE)
+        self.idler_axis().home_position = lambda: 15.0
+        self.hh.run_gcode('MMU_IDLER UNIT=0 HOME=1')
+        self.assertIn('Idler homing triggered after', "\n".join(self.hh.errors))
+        self.assertFalse(self.idler.is_homed)
+
     def test_disabled_range_homes_with_a_single_move(self):
         self.boot(0.0)
         calls = self.record_motion()

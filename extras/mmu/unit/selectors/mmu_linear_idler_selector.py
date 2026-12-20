@@ -751,6 +751,15 @@ class MmuIdlerCommand(BaseCommand):
         gate = gcmd.get_int('GATE', None)
         position = gcmd.get_float('POSITION', None)
 
+        try:
+            self._idler_action(gcmd, mmu_unit, idler, home, gate, position)
+        except MmuError as ee:
+            # Report like other MMU commands instead of an "Internal error" that shuts klipper down
+            mmu.handle_mmu_error(str(ee))
+
+    def _idler_action(self, gcmd, mmu_unit, idler, home, gate, position):
+        """Perform the requested MMU_IDLER action (home, move to gate or to a raw position)."""
+        mmu = mmu_unit.mmu
         if home:
             idler.home()
         elif gate is not None:
