@@ -698,7 +698,11 @@ class MmuCalibrateIdlerCommand(BaseCommand):
             idler.var_manager.set(VARS_MMU_IDLER_OFFSETS, idler.idler_offsets, write=True, namespace=mmu_unit.name)
             mmu.log_always(f"Idler position for gate {lgate} saved: {position}")
 
+        was_calibrated = idler.calibrator.check_calibrated(CALIBRATED_SELECTOR)
         idler._check_calibrated()
+        if not was_calibrated and idler.calibrator.check_calibrated(CALIBRATED_SELECTOR):
+            # Saving the last missing position completes the selector calibration: say so
+            mmu.log_always("Idler calibration complete - selector of %s is now fully calibrated" % mmu_unit.name)
 
 
 # -----------------------------------------------------------------------------------------------------------

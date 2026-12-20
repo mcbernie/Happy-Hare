@@ -936,6 +936,25 @@ class TestPrusaSelectorCalibrationState(unittest.TestCase):
         self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=10.9 SAVE=0')
         self.assertTrue(self.calibrated())
 
+    def test_completing_the_idler_calibration_is_announced(self):
+        """
+        Saving the last missing idler position used to complete the calibration silently,
+        which left users on the real MMU2S waiting for a confirmation that never came.
+        """
+        self.boot(calibrate=True)
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=-1 SAVE=0')
+        self.hh.gcode.raw.clear()
+        self.hh.gcode.console.clear()
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=10.9 SAVE=0')
+        output = "\n".join(self.hh.gcode.console + self.hh.gcode.raw)
+        self.assertIn('Idler calibration complete', output)
+        # Re-saving a position of an already calibrated idler is not news
+        self.hh.gcode.raw.clear()
+        self.hh.gcode.console.clear()
+        self.hh.run_gcode('MMU_CALIBRATE_IDLER UNIT=0 LGATE=2 POSITION=10.9 SAVE=0')
+        output = "\n".join(self.hh.gcode.console + self.hh.gcode.raw)
+        self.assertNotIn('Idler calibration complete', output)
+
     def test_stored_incomplete_idler_offsets_are_not_calibrated_at_ready(self):
         """Complete selector offsets must not mark the unit calibrated past a -1 idler offset."""
         from extras.mmu.mmu_constants import VARS_MMU_IDLER_OFFSETS
