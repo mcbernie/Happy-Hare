@@ -35,10 +35,9 @@ machine); see the references for the full derivations:
   (`src/basecmd.c:move_finalize`). One node per outstanding compressed
   `queue_step` command; freed as steps execute.
 - **SHR16** (two cascaded 74HC595): bits 0/1 gear DIR/ENABLE, 2/3 selector
-  DIR/ENABLE, 4/5 idler DIR/ENABLE, 6-7 spare, 8-15 LEDs. DATA/CLOCK are
-  shared with the TMC2130 software SPI bus (PB5/PC7) — `shift_register.py`
-  bypasses Klipper's pin collision check via `allow_multi_use_pin` + raw MCU
-  OIDs. LATCH (PB6) is exclusive.
+  DIR/ENABLE, 4/5 idler DIR/ENABLE, 6-7 spare, 8-15 LEDs. The SR is
+  bitbanged on PB5 (DATA) / PB6 (LATCH) / PC7 (CLOCK); the TMC2130s use the
+  hardware SPI bus (`spi_bus: spi`, PB1/PB2/PB3) — no pins are shared.
 - Stepper DIR pins are dummy GPIOs; the real direction lives on an SR bit
   (`dir_sr_pin`, written from Python before every move — see
   `mmu_stepper.py:_pre_set_dir_pin`). ENABLE also goes through the SR.

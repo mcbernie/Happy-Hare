@@ -1,184 +1,154 @@
 # Flashing Klipper onto the Prusa MMU3 Board
 
+The authoritative pin/driver defaults come from the installer
+(`installer/boards/custom/Kconfig.prusa_mmu3`, `installer/mmu_types/Kconfig.prusa`,
+`config/base/mmu.cfg`, `config/base/mmu_hardware.cfg`). Prefer generating the
+config with the installer over hand-writing it.
+
 ## MMU3 Board Hardware
 
-- **MCU**: ATMega32U4 (same chip as Arduino Leonardo/Pro Micro)
-- **Bootloader**: Arduino CDC bootloader (DFU-compatible)
-- **USB**: Native USB on ATMega32U4 (no USB-to-UART chip needed)
-- **Frequency**: 16 MHz crystal
+- **MCU**: ATmega32U4, 16 MHz crystal
+- **Bootloader**: Caterina (Arduino Leonardo/Pro Micro style, avr109 protocol)
+- **USB**: native USB on the ATmega32U4 (no USB-to-UART chip)
+- **Drivers**: 3x TMC2130 on the hardware SPI bus; DIR/ENABLE/LEDs on a 74HC595 x2 shift register (SHR16)
 
-## Building Klipper for ATMega32U4
-
-On the Raspberry Pi (or host):
+## Building Klipper for the ATmega32U4
 
 ```bash
 cd ~/klipper
 make menuconfig
 ```
 
-Select:
 ```
-Micro-controller Architecture: AVR
+Micro-controller Architecture: Atmega AVR
 Processor model: atmega32u4
-Bootloader: Arduino/CDC bootloader (at 256)
 Communication interface: USB
 ```
 
-Then build:
+- Klipper's AVR target has **no bootloader-offset option** for the atmega32u4;
+  do not look for one. The firmware is flashed over the existing Caterina bootloader.
+- `CONFIG_WANT_BUTTONS` is `y` by default and is required for the FINDA sensor
+  (registered via `buttons.register_debounce_button`). Only deselecting it (to save
+  flash) would break the sensor.
+- `CONFIG_WANT_SOFTWARE_SPI` is **not** needed: the shift register is bitbanged via
+  `digital_out` and the TMC2130s use hardware SPI. It is only relevant if a
+  `miso_pin` is configured on the shift register (not the case).
+- **Set a unique USB serial number.** Klipper on AVR has no chip id; the USB serial
+  is `CONFIG_USB_SERIAL_NUMBER` (default `"12345"`). If a second atmega32u4 Klipper
+  MCU is attached (e.g. a fan controller), both appear as
+  `usb-Klipper_atmega32u4_12345-if00`. Under
+  "Enable extra low-level configuration options" -> "USB ids" set a unique value
+  (e.g. `mmu3`), giving `/dev/serial/by-id/usb-Klipper_atmega32u4_mmu3-if00`.
+
 ```bash
 make clean
 make
 ```
 
-Output: `out/klipper.elf` and `out/klipper.hex`
+Output: `out/klipper.elf`, `out/klipper.hex`.
 
 ## Flashing
 
-### Method 1: DFU (preferred if MMU3 is accessible)
+### Via the Caterina bootloader (avr109)
 
-Put the MMU3 board in DFU mode:
-- Press and hold the RESET button on the MMU3 board
-- OR short the RESET pin to GND twice quickly (double-reset to trigger bootloader)
-- The board will appear as an ATmega32u4 DFU device
+1. Enter the bootloader:
+   - while the original Prusa firmware is running: open the serial port at
+     1200 baud and close it again (1200-baud touch), or
+   - press RESET (the bootloader stays active for a few seconds).
+2. The board appears as a new `/dev/ttyACM*` (check `ls /dev/serial/by-id/` or `dmesg`).
+3. Flash:
 
-```bash
-# Check if DFU device appeared
-lsusb | grep "03eb:2ff4"   # Atmel DFU
-
-# Flash
-dfu-programmer atmega32u4 erase
-dfu-programmer atmega32u4 flash out/klipper.hex
-dfu-programmer atmega32u4 launch
-```
-
-Or using avrdude (if DFU not available):
 ```bash
 avrdude -p atmega32u4 -c avr109 -P /dev/ttyACM0 -b 57600 -D -U flash:w:out/klipper.hex:i
 ```
 
-Note: avr109 is the Arduino bootloader protocol. The board may appear as `/dev/ttyACM0` 
-when in bootloader mode (after double-reset).
+**Re-flashing a board that already runs Klipper:** stock AVR Klipper has no
+bootloader request; `restart_method: command` only resets the MCU (it does not
+stay in the bootloader). Press the board's hardware RESET - Caterina stays in the
+bootloader for ~8 s after an external reset - and start avrdude within that window.
+The 1200-baud touch only works for the first flash while the Prusa firmware runs.
+A fork-only `HAVE_BOOTLOADER_REQUEST` patch in Klipper's `src/avr` (MCU firmware)
+would enable a software bootloader entry; it is not part of this repo (unverified).
+The `dfu-programmer` / "Arduino CDC bootloader (at 256)" instructions that
+appeared in earlier versions of this document do not apply to this board.
 
-### Method 2: ICSP Header (if available)
+### ICSP (fallback / bricked bootloader)
 
-If the MMU3 board has an ICSP header (6-pin):
-```bash
-avrdude -p atmega32u4 -c usbasp -U flash:w:out/klipper.hex:i
-```
+If the board exposes a 6-pin ICSP header, flash with a programmer (e.g. usbasp).
+Note this overwrites the Caterina bootloader unless the bootloader region is preserved
+(unverified on this board).
 
 ## Identifying the USB Device
 
-Once Klipper firmware is running, the MMU3 board appears as:
-```
-/dev/serial/by-id/usb-Klipper_atmega32u4_XXXXXXXXXX-if00
-```
-
-To find it:
 ```bash
 ls /dev/serial/by-id/
+# usb-Klipper_atmega32u4_<your serial>-if00
 ```
 
-## printer.cfg Changes
+## printer.cfg
 
-Replace the old bridge_mcu approach with direct USB:
+The Pi talks to the Einsy and the MMU3 board directly:
 
 ```ini
 [mcu]
-serial: /dev/serial0        # Einsy board via UART
-restart_method: command
-baud: 115200
+serial: /dev/serial0        # Einsy (unchanged)
 
 [mcu mmu]
-serial: /dev/serial/by-id/usb-Klipper_atmega32u4_XXXXXX-if00
-restart_method: arduino     # Arduino CDC bootloader double-reset
+serial: /dev/serial/by-id/usb-Klipper_atmega32u4_mmu3-if00
 ```
 
-The `restart_method: arduino` tells Klipper to use the DTR trick to reset the
-ATMega32U4 into bootloader mode for firmware updates.
+Do **not** set `restart_method: arduino` - that is for boards with a DTR-reset
+UART bridge. This is a native-USB board; omit `restart_method` and Klipper
+auto-selects `command` (the AVR firmware has the reset command).
 
-## Old Approach (Bridge MCU) — ABANDONED
+The installer writes the `[mcu ...]` section from the chosen serial device; the name
+is `[[MCU_NAME]]` of the unit.
 
-The previous approach used the Einsy Rambo's USART2 to talk to the MMU3:
+## Old Approach (Bridge MCU) - abandoned
 
-```ini
-# OLD — DO NOT USE
-[mcu mmu3]
-bridge_mcu: mcu
-usart_number: 2
-baud: 76800
-```
+Bridging through the Einsy USART2 (`bridge_mcu`) required custom firmware on both
+boards, had higher latency and was fragile. Do not use it.
 
-This forwarded Klipper communication from the Pi through the Einsy board. 
-It was abandoned because:
-1. Requires custom firmware on both Einsy and MMU3
-2. Communication latency is higher
-3. The MMU3 was running Prusa's firmware, not Klipper
-4. The approach is fragile and hard to debug
+## No Klipper host (klippy) patch needed
 
-The new approach (MMU3 directly on USB as a second MCU) is cleaner.
+Earlier versions required patching Klipper's `stepper.py`. This is no longer the
+case (this refers to klippy only, not to MCU firmware options above): DIR is written from Python through `dir_sr_pin` (see `extras/mmu_stepper.py`,
+commit 528e5421) and each stepper's `dir_pin` is a dummy GPIO. Nothing under
+`klipper-patches/` is needed.
 
-## ATMega32U4 Pin Reference for MMU3
+## Klipper version compatibility
 
-Key pins as referenced in Klipper config (`mmu:PXN`):
+Klipper commit `f7e0207c4` (Nov 2025) changed `cartesian_stepper_alloc`. This branch
+includes the upstream fix `c096ee21`, so newer Klipper works.
 
-```
-Port B:
-  PB4 = Gear stepper STEP
-  PB5 = SHR DATA (shift register MOSI)
-  PB6 = SHR LATCH
-  PB7 = Idler TMC CS (SPI chip select)
+## Pin Reference (ATmega32U4, from the installer defaults)
 
-Port C:
-  PC6 = Gear TMC CS
-  PC7 = SHR CLOCK
+| Signal | Pin |
+|--------|-----|
+| Gear STEP / CS / DIAG | PB4 / PC6 / PF4 |
+| Selector STEP / CS / DIAG | PD4 / PD7 / PF1 |
+| Idler STEP / CS / DIAG | PD6 / PB7 / PF0 |
+| Dummy DIR pins (real DIR on SR) | gear PD5, selector PF2, idler PF3 |
+| SR DATA / LATCH / CLOCK | PB5 / PB6 / PC7 |
+| Gate sensor (FINDA) | PF6 |
 
-Port D:
-  PD4 = Selector stepper STEP
-  PD5 = (referenced as CS spare)
-  PD6 = Idler stepper STEP
-  PD7 = Selector TMC CS
+DIAG pins use `^!` (pull-up, inverted); CS pins have no inversion.
 
-Port F:
-  PF0 = Idler TMC DIAG0 (StallGuard)
-  PF1 = Selector TMC DIAG0 (StallGuard)
-  PF4 = Gear TMC DIAG0 (StallGuard)
-  PF6 = Gate filament sensor
-  PF7 = (SPI CS for SHR - not used in soft bitbang)
-```
+## TMC2130 SPI: hardware SPI
 
-## TMC2130 SPI Communication
+The TMC2130 drivers are on the ATmega32U4 **hardware SPI** bus
+(`spi_bus: spi`): PB3 = MISO, PB2 = MOSI, PB1 = SCK, with PB0 (SS) is set as an
+output by Klipper's AVR SPI code (no config needed). Individual chip selects are PC6, PD7, PB7.
 
-All 3 TMC2130 drivers on the MMU3 use shared SPI bus (MOSI=PB5, SCK=PC7, MISO=PF6)
-with individual CS pins (PC6, PD7, PB7).
+Do **not** use `spi_software_*_pin`. Earlier docs listed
+`spi_software_mosi_pin=PB5`, `miso=PF6`, `sclk=PC7` - this is wrong. PB5/PC7 are the
+shift-register data/clock lines, and **PF6 is the FINDA sensor**.
 
-**Important**: PB5 and PC7 are ALSO used for the shift register! The TMC drivers
-and shift register share the same SPI data/clock lines. This works because:
-- TMC SPI uses CS to select individual drivers
-- Shift register uses LATCH (PB6) to latch data
+> **Never set `miso_pin: mmu:PF6` on the shift register** (or anywhere as a
+> SPI/shift-register MISO) - PF6 is the filament sensor.
 
-They must NOT be used simultaneously. In practice, Klipper handles them at different
-times:
-- TMC configuration happens at startup (config phase)
-- Shift register writes happen during motion
-
-This sharing is by design in the MMU3 board hardware.
-
-## SPI Configuration for TMC2130
-
-The TMC2130 drivers use software SPI:
-
-```ini
-[tmc2130 stepper_mmu_gear]
-cs_pin: !mmu:PC6
-spi_software_mosi_pin: mmu:PB5
-spi_software_miso_pin: mmu:PF6
-spi_software_sclk_pin: mmu:PC7
-run_current: 0.500
-sense_resistor: 0.110
-hold_current: 0.01
-diag0_pin: ^!mmu:PF4
-```
-
-Note: Use `spi_software_*` pins rather than hardware SPI bus, since the hardware
-SPI pins on ATMega32U4 are at different locations (PB2/PB1) than what the MMU3
-board uses.
+The installer generates the TMC sections (named `tmc2130_<unit>_gear`,
+`tmc2130_<unit>_selector`, `tmc2130_<unit>_idler`) with
+`spi_bus: spi`; the shift register and the TMC SPI bus do not share pins.
+Defaults (installer): gear 0.5 A run / 0.01 A hold, selector 0.8 A / 0.3 A,
+idler 0.8 A / 0.1 A; sense resistor 0.110.

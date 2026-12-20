@@ -1,287 +1,200 @@
-# MMU3 + Happy-Hare Setup Checklist
+# MMU3 + Happy Hare Setup Checklist
+
+The recommended path is the Happy Hare installer (`install.sh`, menuconfig: vendor
+"Prusa", MMU3), which generates all hardware sections. The snippets below show what
+it generates so you can verify or hand-edit. Authoritative sources:
+`installer/boards/custom/Kconfig.prusa_mmu3`, `installer/mmu_types/Kconfig.prusa`,
+`config/base/mmu.cfg`, `config/base/mmu_hardware.cfg`.
 
 ## Prerequisites
 
-- [ ] MMU3 board physically connected to Raspberry Pi via USB
-- [ ] Einsy (MK3S+) connected via `/dev/serial0` (internal UART)
-- [ ] Klipper is running and MK3S+ printer works normally
+- [ ] MMU3 board connected to the Raspberry Pi via USB
+- [ ] Einsy (MK3S+) connected via `/dev/serial0`
+- [ ] Klipper running and the printer works normally
 
 ---
 
-## Step 1: Flash Klipper onto MMU3 Board
+## Step 1: Flash Klipper onto the MMU3 board
 
-See `klipper-on-mmu3-board.md` for full details.
+See `klipper-on-mmu3-board.md`. Summary:
+
+- `make menuconfig`: AVR, atmega32u4, USB. No bootloader-offset option exists.
+- Set a **unique USB serial number** (e.g. `mmu3`) under "Enable extra low-level
+  configuration options" -> "USB ids". Otherwise a second atmega32u4 Klipper MCU
+  collides (`usb-Klipper_atmega32u4_12345-if00` for both).
+- Enter the Caterina bootloader (1200-baud touch while the Prusa firmware runs, or
+  RESET), then:
 
 ```bash
-cd ~/klipper
-make menuconfig   # AVR atmega32u4, Arduino CDC, USB
-make
-# Put MMU3 in DFU/bootloader mode, then:
-dfu-programmer atmega32u4 erase && dfu-programmer atmega32u4 flash out/klipper.hex && dfu-programmer atmega32u4 launch
+avrdude -p atmega32u4 -c avr109 -P /dev/ttyACM0 -b 57600 -D -U flash:w:out/klipper.hex:i
 ```
 
-- [ ] MMU3 MCU appears after flashing:
-  ```bash
-  ls /dev/serial/by-id/ | grep Klipper_atmega32u4
-  ```
+- [ ] MMU3 MCU appears: `ls /dev/serial/by-id/ | grep Klipper_atmega32u4`
 
 ---
 
-## Step 2: Install shift_register.py Module
+## Step 2: Install Happy Hare modules
 
-The Happy-Hare install script handles this automatically (it symlinks everything
-from `extras/` to Klipper's `klippy/extras/`):
+`install.sh` symlinks everything from `extras/` (including `shift_register.py`) into
+Klipper's `klippy/extras/`:
 
 ```bash
-cd ~/software/Happy-Hare && bash install.sh
+cd ~/Happy-Hare && bash install.sh
 ```
 
-Or manually:
-```bash
-ln -sf ~/software/Happy-Hare/extras/shift_register.py ~/klipper/klippy/extras/
-```
+No Klipper host patch is required (DIR bit is written via `dir_sr_pin`).
 
-- [ ] File is symlinked at `~/klipper/klippy/extras/shift_register.py`
+- [ ] `~/klipper/klippy/extras/shift_register.py` is symlinked
+- [ ] Klipper is recent enough / includes upstream fix `c096ee21` for the
+      `cartesian_stepper_alloc` change (Klipper `f7e0207c4`, Nov 2025)
 
 ---
 
-## Step 3: Update printer.cfg
+## Step 3: printer.cfg
 
-Replace the old MMU3 MCU section in `~/printer_data/config/printer.cfg`:
-
-**REMOVE** (or leave commented):
-```ini
-#[mcu mmu]
-#bridge_mcu: mcu
-#usart_number: 2
-#baud: 76800
-```
-
-**ADD**:
-```ini
-[mcu mmu]
-serial: /dev/serial/by-id/usb-Klipper_atmega32u4_XXXXXXXXXX-if00
-restart_method: arduino
-```
-
-Also ensure:
 ```ini
 [mcu]
-serial: /dev/serial0        # Einsy board (unchanged)
-restart_method: command
-baud: 115200
+serial: /dev/serial0
+
+[mcu mmu]
+serial: /dev/serial/by-id/usb-Klipper_atmega32u4_mmu3-if00
 ```
 
-- [ ] `printer.cfg` updated with MMU3 direct USB serial
+Omit `restart_method` for the MMU MCU (do not use `arduino`).
+
+- [ ] MMU3 MCU section present
 
 ---
 
-## Step 4: Update mmu/base/mmu_hardware.cfg
+## Step 4: Verify the generated hardware config
 
-Enable the shift register and MMU hardware definitions:
-
-### 4a: Shift Register Section
-
-In `~/printer_data/config/mmu/base/mmu_hardware.cfg` or in `printer.cfg`,
-add/uncomment:
+### 4a: Shift register (in `mmu.cfg`, must precede `[mmu_machine]`)
 
 ```ini
 [shift_register mmu_sr]
-mcu: mmu
-num_registers: 2
-data_pin: mmu:PB5
-clock_pin: mmu:PC7
-latch_pin: mmu:PB6
+num_registers : 2
+data_pin      : mmu:PB5
+clock_pin     : mmu:PC7
+latch_pin     : mmu:PB6
+led_mask      : 0xFF00
 ```
 
-### 4b: Gear Stepper TMC (with SPI)
+Bits: 0/1 gear DIR/EN, 2/3 selector DIR/EN, 4/5 idler DIR/EN (enables active low),
+6-15 LEDs. The shift register is bitbanged; `CONFIG_WANT_SOFTWARE_SPI` is not needed.
+
+### 4b: Steppers and TMC2130 (hardware SPI)
+
+Names in the generated config are `[mmu_stepper unit0_gear|selector|idler]` with
+`tmc2130_unit0_*` driver sections, all with `spi_bus: spi`. Key lines:
 
 ```ini
-[tmc2130 stepper_mmu_gear]
-cs_pin: !mmu:PC6
-spi_software_mosi_pin: mmu:PB5
-spi_software_miso_pin: mmu:PF6
-spi_software_sclk_pin: mmu:PC7
-run_current: 0.500
-sense_resistor: 0.110
-hold_current: 0.01
-diag0_pin: ^!mmu:PF4
+[mmu_stepper unit0_gear]
+step_pin    : mmu:PB4
+dir_pin     : mmu:PD5       # dummy, real DIR is on the shift register
+dir_sr_pin  : mmu_sr:0      # not inverted: positive moves load filament
+enable_pin  : !mmu_sr:1
 
-[stepper_mmu_gear]
-step_pin: mmu:PB4
-dir_pin: !mmu_sr:0
-enable_pin: !mmu_sr:1
-microsteps: 16
-rotation_distance: 19.394
-full_steps_per_rotation: 200
+[mmu_stepper unit0_selector]
+step_pin    : mmu:PD4
+dir_pin     : mmu:PF2       # dummy
+dir_sr_pin  : mmu_sr:2
+enable_pin  : !mmu_sr:3
+endstop_pin : tmc2130_unit0_selector:virtual_endstop
+
+[mmu_stepper unit0_idler]
+step_pin    : mmu:PD6
+dir_pin     : mmu:PF3       # dummy
+dir_sr_pin  : mmu_sr:4      # not inverted: idler homes toward the silicone stop at 0
+enable_pin  : !mmu_sr:5
+endstop_pin : tmc2130_unit0_idler:virtual_endstop
 ```
 
-### 4c: Selector Stepper TMC
+TMC chip selects: gear PC6, selector PD7, idler PB7. DIAG: gear `^!PF4`,
+selector `^!PF1`, idler `^!PF0`. Installer defaults: idler `rotation_distance` 40
+(not 128), idler 16 microsteps, selector 8 microsteps, StallGuard SGT selector 15 /
+idler 10, gear load/unload 25 mm/s @ accel 800.
 
-```ini
-[tmc2130 stepper_mmu_selector]
-cs_pin: !mmu:PD7
-spi_software_mosi_pin: mmu:PB5
-spi_software_miso_pin: mmu:PF6
-spi_software_sclk_pin: mmu:PC7
-run_current: 0.800
-sense_resistor: 0.110
-hold_current: 0.1
-diag0_pin: ^!mmu:PF1
-driver_SGT: 3
+> **Never** configure TMC SPI as software SPI with `miso: PF6` / `mosi: PB5` /
+> `sclk: PC7`: PB5/PC7 are the shift register, PF6 is the FINDA sensor. The TMC bus
+> is hardware SPI (PB3 MISO / PB2 MOSI / PB1 SCK, PB0 SS is set as output by Klipper's AVR SPI code, no config needed).
 
-[stepper_mmu_selector]
-step_pin: mmu:PD4
-dir_pin: mmu_sr:2
-enable_pin: !mmu_sr:3
-microsteps: 16
-rotation_distance: 8
-full_steps_per_rotation: 200
-endstop_pin: tmc2130_stepper_mmu_selector:virtual_endstop
-endstop_name: mmu_sel_touch
-homing_retract_dist: 0
-```
+### 4c: Gate sensor
 
-### 4d: Idler Stepper TMC
+The FINDA on PF6 is configured as the shared exit sensor
+(`mmu_shared_exit_switch_pin : mmu:PF6`, not inverted). It needs `CONFIG_WANT_BUTTONS`
+in the Klipper MCU build (default `y`).
 
-```ini
-[tmc2130 stepper_mmu_idler]
-cs_pin: !mmu:PB7
-spi_software_mosi_pin: mmu:PB5
-spi_software_miso_pin: mmu:PF6
-spi_software_sclk_pin: mmu:PC7
-run_current: 0.800
-sense_resistor: 0.110
-hold_current: 0.1
-diag0_pin: ^!mmu:PF0
-driver_SGT: 12
+### 4d: Machine
 
-[stepper_mmu_idler]
-step_pin: mmu:PD6
-dir_pin: !mmu_sr:4
-enable_pin: !mmu_sr:5
-microsteps: 16
-endstop_pin: tmc2130_stepper_mmu_idler:virtual_endstop
-endstop_name: mmu_idler_touch
-full_steps_per_rotation: 200
-rotation_distance: 128     # Tune this! Full rotation = num_gates positions
-position_max: 100          # Tune based on physical travel
-position_min: 0
-homing_retract_dist: 0
-position_endstop: 0
-```
+Generated values: vendor `Prusa`, version `3.0`, 5 gates, linear idler selector
+(`extras/mmu/unit/selectors/mmu_linear_idler_selector.py`), no servo, no bypass.
 
-**Note on `rotation_distance` for idler**: This needs calibration. The idler is a
-rotating barrel. For 5 gates, the idler rotates a fixed amount per gate. Start
-with 128 and calibrate via `MMU_CALIBRATE_IDLER`.
-
-### 4e: Gate Sensor
-
-```ini
-[mmu_sensors]
-gate_switch_pin: ^mmu:PF6
-```
-
-- [ ] All stepper sections enabled in mmu_hardware.cfg
-- [ ] Selector servo section is DISABLED (not applicable for Prusa MMU3)
+- [ ] Hardware sections generated, selector servo not present
 
 ---
 
-## Step 5: Verify mmu_machine.cfg Settings
-
-In `~/printer_data/config/mmu/base/mmu_parameters.cfg` (or equivalent):
-
-```ini
-[mmu_machine]
-num_gates: 5
-mmu_vendor: Prusa
-mmu_version: 3.0
-homing_extruder: 1
-```
-
-- [ ] Prusa vendor/version set correctly
-
----
-
-## Step 6: Restart and Verify
+## Step 5: Restart and verify
 
 ```bash
 sudo systemctl restart klipper
-```
-
-Check Klipper log for errors:
-```bash
 tail -f ~/printer_data/logs/klippy.log
 ```
 
-Expected: Klipper connects to both `mcu` (Einsy) and `mmu` (MMU3).
+- [ ] Both MCUs connect (`mcu` and `mmu`)
+- [ ] No "Unknown pin" errors for `mmu_sr:N`
+- [ ] All three TMC2130 report "Found tmc2130" over SPI
 
-- [ ] Both MCUs connect without errors
-- [ ] No "Unknown pin" errors for `mmu_sr:N` pins
-- [ ] shift_register module loads successfully
+**Wait after connect:** the first shift-register write is deferred ~30 s after
+`klippy:connect` (USB clock-sync convergence). Do not command moves until then. The
+enable bits are intended to start in the disabled state.
 
 ---
 
-## Step 7: Basic Motor Tests
-
-In Mainsail/Fluidd console:
+## Step 6: Basic motor tests
 
 ```gcode
-; Test gear stepper  
-MMU_TEST_MOVE MOVE=10 SPEED=10
-
-; Test selector (requires homing first)
 MMU_HOME
-
-; Test idler
+MMU_TEST_MOVE MOVE=10 SPEED=10
 MMU_IDLER HOME=1
 MMU_IDLER GATE=0
 MMU_IDLER GATE=4
 ```
 
-- [ ] Gear stepper moves in correct direction
-- [ ] Selector homes correctly using stallguard
+- [ ] Gear moves in the correct direction (positive = load)
+- [ ] Selector homes via StallGuard
 - [ ] Idler moves to each gate position
 
 ---
 
-## Step 8: Calibration
+## Step 7: Calibration
 
-### Selector Calibration
 ```gcode
 MMU_CALIBRATE_SELECTOR
+MMU_CALIBRATE_GEAR
 ```
 
-### Idler Calibration
-
-The idler calibration is currently manual — you need to physically determine 
-the correct positions for each gate.
+Idler offsets are stored in `mmu_vars.cfg` (`mmu_idler_offsets`) as idler positions
+in **mm** (rotation_distance 40, 16 microsteps: 1 mm = 9 degrees). The list has
+`num_gates + 1` entries; the last is the disengaged position. Without saved values the
+CAD defaults are used: `[19.7, 15.3, 10.9, 6.4, 2.0, 23.5]`.
 
 ```gcode
-; Move idler to gate 0 position, confirm, then save
-MMU_CALIBRATE_IDLER GATE=0 POSITION=0
-
-; Move idler to gate 1 position
-MMU_CALIBRATE_IDLER GATE=1 POSITION=20  ; adjust value
-
-; ... repeat for all 5 gates
-MMU_CALIBRATE_IDLER GATE=5 POSITION=100  ; gate 5 = disengaged position
+MMU_CALIBRATE_IDLER                       ; report current calibration
+MMU_CALIBRATE_IDLER LGATE=0 POSITION=19.7 ; save idler position for local gate 0 (SAVE=1 is the default)
+MMU_CALIBRATE_IDLER LGATE=5 POSITION=23.5 ; LGATE=num_gates = disengaged position
+MMU_CALIBRATE_IDLER RESET=1               ; reset to the CAD defaults
 ```
 
-**TODO**: Implement auto-calibration for idler similar to selector auto-calibration.
+`GATE=` (global index) can be used instead of `LGATE=`. Automatic idler
+calibration is not implemented.
 
 ---
 
-## Known Issues / TODOs
+## Known Issues / Limitations
 
-1. **Idler calibration** is manual. Need auto-calibration routine.
-2. **Shutdown safety**: The shift register doesn't actively disable steppers on
-   emergency stop. The outputs hold their last latched values.
-3. **SPI sharing**: TMC2130 SPI and shift register share PB5/PC7. Currently
-   handled by time separation (TMC config at startup, SR writes during motion).
-   If TMC StallGuard is active during motion this may cause conflicts — monitor.
-4. **`mmu_idler.py`**: This file has a `load_config` function that is vestigial
-   from an earlier approach. It's NOT included in the current mmu/ package
-   `__init__.py` so shouldn't cause issues, but verify it's not being loaded.
-5. **check_move idler limits**: `check_move` in `mmu_machine.py` now handles
-   axis 2 (idler) speed limits, but needs testing.
+1. **Shutdown safety:** on MCU shutdown / emergency stop the shift register outputs
+   hold their last latched value - motors are **not** de-energized by the SR.
+2. **Boot delay:** first SR write ~30 s after connect (see Step 5).
+3. **Idler calibration** is manual.
+4. The old `buzz_motor` crash is fixed; the old `mmu_idler.py` / `mmu_selector.py`
+   modules no longer exist in this layout (`mmu_machine.py` is still active).
