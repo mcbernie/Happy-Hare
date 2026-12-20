@@ -196,6 +196,8 @@ class LinearIdlerSelector(LinearSelector):
 
 class LinearSelectorIdler:
 
+    STALLGUARD_SETTLE_TIME = 1.0 # s between two StallGuard homing moves (away, then home)
+
     def __init__(self, config, mmu_unit, selector):
         self.config = config
         self.mmu_unit = mmu_unit                # This physical MMU unit
@@ -455,14 +457,13 @@ class LinearSelectorIdler:
         tolerance = self.p.idler_homing_tolerance
         with self.mmu.wrap_action(ACTION_HOMING):
             self.mmu.log_info("Homing MMU Idler...")
-            was_homed = self.is_homed
             self.is_homed = False
             self.homing_failed = True
             self.mmu.movequeue_wait()
             try:
                 try:
                     if homing_range > 0:
-                        self._move_away_from_endstop(homing_range + tolerance, was_homed)
+                        self._move_away_from_endstop(homing_range + tolerance)
                     traveled = abs(self.idler_stepper.do_home_rail())
                 except Exception as e:  # Homing failed
                     raise MmuError("Homing idler failed. Klipper reports: %s" % str(e))
@@ -482,26 +483,32 @@ class LinearSelectorIdler:
             self.mmu.log_debug("Idler homing move measured %.1fmm" % traveled)
 
 
-    def _move_away_from_endstop(self, distance, position_known):
+    def _move_away_from_endstop(self, distance):
         """
-        Plain move away from the homing endstop at homing speed, so that the homing move
-        that follows covers at least `distance`. Deliberately not stopped by an endstop.
+        Move away from the homing endstop at homing speed, so that the homing move that
+        follows covers the whole idler stroke.
 
-        With a known position (idler homed) only the missing part is moved, so an idler
-        already near the far end does not grind against the hard stop. Otherwise the full
-        distance is moved blind: on the MMU2S it may run into the far hard stop and skip a
-        few steps, exactly like the stock Prusa firmware does.
+        The move is itself a StallGuard homing move against the far hard stop (MMU2S): it
+        stops as soon as the barrel touches that stop, wherever the idler started. A blind
+        move of `distance` would instead grind against the stop for whatever part of the
+        distance lies beyond it - after every restart the start position is unknown, so that
+        could be most of the stroke. A missing trigger is not an error: the idler then simply
+        moved the full distance, which is all the following homing move needs.
         """
         hi = self.idler_stepper.rail.get_homing_info()
-        if position_known:
-            distance -= abs(self.idler_stepper.commanded_pos - hi.position_endstop)
-        if distance <= 0:
-            return
         direction = -1. if hi.positive_dir else 1.
-        target = self.idler_stepper.commanded_pos + direction * distance
-        self.mmu.log_trace("IDLER MOVE AWAY: distance=%.1f, speed=%.1f" % (distance, hi.speed))
-        self.idler_stepper.do_move(target, hi.speed, self.p.selector_accel)
+        start = self.idler_stepper.commanded_pos
+        target = start + direction * distance
+        self.mmu.log_trace("IDLER MOVE AWAY: up to %.1fmm, speed=%.1f, stopping at the far stop" % (distance, hi.speed))
+        result = self.idler_stepper.do_homing_move(
+            target, hi.speed, self.p.selector_accel,
+            probe_pos=True, triggered=True, check_trigger=False,
+        )
         self.mmu.movequeue_wait()
+        self.mmu.log_debug("Idler away move stopped after %.1fmm" % abs(result['trig_pos'] - start))
+        # The TMC2130 stall flag left by stopping at the far stop can trip the homing move
+        # that follows straight away; Klipper's sensorless homing guide pauses in between
+        self.idler_stepper.dwell(self.STALLGUARD_SETTLE_TIME)
 
 
     def reinit(self):

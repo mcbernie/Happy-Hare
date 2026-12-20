@@ -237,6 +237,9 @@ class HomingMove:
             toolhead.set_position([target_axis, 0., 0., 0.])
             toolhead.flush_step_generation()
             _home_wait_all(self.endstops, print_time)
+            if not check_triggered:
+                # Real Klipper only complains about a missing trigger when asked to
+                return movepos
             names = ', '.join(name for _es, name in leaves)
             raise printer.command_error(
                 'No trigger on %s after full movement' % (names or 'endstop',))

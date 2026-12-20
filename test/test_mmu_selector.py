@@ -1203,15 +1203,29 @@ class TestIdlerHomingRange(unittest.TestCase):
         axis.place(axis.carriage)
 
     def record_motion(self):
-        """Record idler plain moves and rail homings, in order."""
+        """
+        Record idler plain moves ('move', commanded distance), endstop-stopped moves
+        ('away', commanded distance, kwargs) and rail homings ('home', measured travel).
+        """
         from unittest import mock
         stepper = self.idler.idler_stepper
         calls = []
         real_move, real_home = stepper.do_move, stepper.do_home_rail
+        real_homing_move = stepper.do_homing_move
 
         def do_move(pos, *args, **kwargs):
             calls.append(('move', pos - stepper.commanded_pos))
             return real_move(pos, *args, **kwargs)
+
+        def do_homing_move(pos, *args, **kwargs):
+            calls.append(('away', pos - stepper.commanded_pos, kwargs))
+            return real_homing_move(pos, *args, **kwargs)
+
+        real_dwell = stepper.dwell
+
+        def dwell(delay):
+            calls.append(('dwell', delay))
+            return real_dwell(delay)
 
         def do_home_rail(*args, **kwargs):
             traveled = real_home(*args, **kwargs)
@@ -1221,19 +1235,21 @@ class TestIdlerHomingRange(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(stepper, 'do_move', do_move).start()
         mock.patch.object(stepper, 'do_home_rail', do_home_rail).start()
+        mock.patch.object(stepper, 'do_homing_move', do_homing_move).start()
+        mock.patch.object(stepper, 'dwell', dwell).start()
         return calls
 
     def test_homing_moves_away_by_the_full_range_then_homes(self):
-        """Position unknown (motors were off): the full away stroke is moved blind."""
+        """Position unknown (motors were off): the away move covers range + tolerance."""
         self.boot(self.RANGE)
         self.idler.disable_motors()
         calls = self.record_motion()
         self.idler.home()
-        self.assertEqual([c[0] for c in calls], ['move', 'home'])
+        self.assertEqual([c[0] for c in calls], ['away', 'dwell', 'home'])
         # Commanded away move is positive (home is at 0) and overshoots by the tolerance...
         self.assertAlmostEqual(calls[0][1], self.RANGE + self.TOLERANCE, places=3)
         # ...but the hard stop limits the travel the homing move then measures
-        self.assertAlmostEqual(calls[1][1], self.RANGE, delta=0.05)  # whole microsteps
+        self.assertAlmostEqual(calls[2][1], self.RANGE, delta=0.05)  # whole microsteps
         self.assertTrue(self.idler.is_homed)
         self.assertAlmostEqual(self.idler_axis().carriage, 0.0, places=3)
 
@@ -1246,29 +1262,57 @@ class TestIdlerHomingRange(unittest.TestCase):
         self.assertEqual(self.hh.errors, [])
         away = self.RANGE + self.TOLERANCE
         self.assertEqual([c[0] for c in calls].count('home'), 1)
-        self.assertEqual(sum(1 for c in calls if c[0] == 'move' and abs(c[1] - away) < 1e-3), 1)
+        self.assertEqual(sum(1 for c in calls if c[0] == 'away' and abs(c[1] - away) < 1e-3), 1)
         self.assertTrue(self.idler.is_homed)
 
-    def test_a_homed_idler_only_moves_the_missing_distance(self):
-        """Known position: no grinding against the far hard stop for the full stroke."""
+    def test_the_away_move_stops_at_the_far_stop_via_stallguard(self):
+        """
+        After a restart the idler position is unknown and the barrel may already sit near
+        the far hard stop. A blind away move then ground against that stop for most of the
+        stroke (heard on the real MMU2S). The away move must be stopped by the idler's
+        StallGuard endstop instead, and a missing trigger must not be an error.
+        """
         self.boot(self.RANGE)
-        self.idler.home()       # at the endstop: seeded disengaged offset lies past this stop
-        self.idler.idler_stepper.do_move(20.0, 20., 800.)
+        self.idler.idler_stepper.do_move(20.0, 20., 800.)   # near the far stop
+        self.idler.disable_motors()                          # position now unknown
         calls = self.record_motion()
         self.idler.home()
-        self.assertEqual([c[0] for c in calls], ['move', 'home'])
-        self.assertAlmostEqual(calls[0][1], self.RANGE + self.TOLERANCE - 20.0, places=3)
-        self.assertAlmostEqual(calls[1][1], self.RANGE, delta=0.05)
+        self.assertEqual([c[0] for c in calls], ['away', 'dwell', 'home'])
+        self.assertGreater(calls[1][1], 0)                  # StallGuard settles between moves
+        away_kwargs = calls[0][2]
+        self.assertFalse(away_kwargs['check_trigger'])      # no trigger is acceptable
+        self.assertIsNone(away_kwargs.get('endstop_name'))  # the default (StallGuard) endstop
+        self.assertAlmostEqual(calls[2][1], self.RANGE, delta=0.05)
         self.assertTrue(self.idler.is_homed)
 
-    def test_a_homed_idler_at_the_far_end_does_not_move_away(self):
+    def test_a_missing_far_stop_trigger_still_homes(self):
+        """StallGuard missing the far stop must not fail homing: the full distance was moved."""
+        self.boot(self.RANGE)
+        axis = self.idler_axis()
+        axis.trip_distance = lambda name, start, delta: (
+            None if delta > 0 else type(axis).trip_distance(axis, name, start, delta))
+        self.idler.home()
+        self.assertTrue(self.idler.is_homed)
+
+    def test_rehoming_from_home_measures_the_full_stroke(self):
+        """Repeated MMU_IDLER HOME=1 from the endstop: away to the far stop, home back."""
+        self.boot(self.RANGE)
+        self.idler.home()
+        calls = self.record_motion()
+        self.idler.home()
+        self.assertEqual([c[0] for c in calls], ['away', 'dwell', 'home'])
+        self.assertAlmostEqual(calls[2][1], self.RANGE, delta=0.05)
+        self.assertTrue(self.idler.is_homed)
+
+    def test_an_idler_already_at_the_far_stop_homes(self):
+        """The away move trips at once (barrel already against the far stop)."""
         self.boot(self.RANGE)
         self.idler.home()       # at the endstop: seeded disengaged offset lies past this stop
         self.idler.idler_stepper.do_move(self.RANGE + self.TOLERANCE, 20., 800.)
         calls = self.record_motion()
         self.idler.home()
-        self.assertEqual([c[0] for c in calls], ['home'])
-        self.assertAlmostEqual(calls[0][1], self.RANGE, delta=0.05)  # physically at the stop
+        self.assertEqual([c[0] for c in calls], ['away', 'dwell', 'home'])
+        self.assertAlmostEqual(calls[2][1], self.RANGE, delta=0.05)  # physically at the stop
         self.assertTrue(self.idler.is_homed)
 
     def test_a_failed_homing_forgets_the_gripped_gate(self):

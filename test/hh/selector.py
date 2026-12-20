@@ -317,6 +317,20 @@ class IdlerAxis(SelectorAxis):
             self.travel_max = self.home_position() + homing_range
             self.carriage = self._clamp(self.carriage)
 
+    def trip_distance(self, name, start, delta):
+        """
+        The idler's home endstop is StallGuard, which trips at WHATEVER stop the barrel runs
+        into. Moving away from home (positive) that is the far hard stop at travel_max, not
+        the home position, so an away move stops there. Without a modelled far stop (range
+        0) nothing trips on the way out. Moving towards home keeps the inherited geometry.
+        """
+        if delta > 0 and name in self._home_endstop_names():
+            if self.travel_max is None:
+                return None
+            travel = max(0., self.travel_max - start)
+            return travel if travel <= delta else None
+        return super().trip_distance(name, start, delta)
+
     def nominal_gate_offsets(self):
         # The idler has no CAD geometry of its own. Leave the carriage where
         # homing would find it: at the far end of the search distance.
