@@ -3286,7 +3286,13 @@ class MmuController(MmuFilamentMovement):
                 self._set_gate_selected(gate) # Will send gate/unit changed events
 
         except MmuError as ee:
-            self.unselect_gate()
+            # Reselecting the gate whose filament is still in the path (e.g. at bootup) must
+            # not lose that identity: it is what lets the filament be unloaded later. The
+            # selector has recorded its own failure (e.g. idler not homed) and fixes itself on
+            # the next move. unselect_gate() would also move, and so re-home, the selector
+            # here, inside error handling, and clear the gate if that homing succeeded.
+            if not (gate == self.gate_selected and self.filament_pos != FILAMENT_POS_UNLOADED):
+                self.unselect_gate()
             raise ee
 
         finally:

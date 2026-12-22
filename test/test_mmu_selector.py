@@ -1025,12 +1025,13 @@ class TestPrusaSelectorCalibrationState(unittest.TestCase):
         self.assertNotIn('MMU_CALIBRATE_IDLER', errors)
 
 
-def prusa_session(options, calibrate=False, pre_bootup=None):
+def prusa_session(options, calibrate=False, pre_bootup=None, **boot_kwargs):
     """
     A booted prusa_mmu3 session with extra config options applied to the rendered config,
     as {(section, option): value}. pre_bootup(hh), if given, runs before bootup homes
     anything. Lets a test model the MMU2S (version 2.0) or set idler
     parameters before Happy Hare reads them, without needing a dedicated profile.
+    Further keyword arguments (e.g. selected_gate) go to Session.boot().
     """
     from unittest import mock
     from test.hh import cfg as cfg_mod
@@ -1044,7 +1045,8 @@ def prusa_session(options, calibrate=False, pre_bootup=None):
 
     hh = session('prusa_mmu3')
     with mock.patch.object(cfg_mod, 'assemble', assemble):
-        hh.boot(calibrate=calibrate, pre_bootup=(lambda: pre_bootup(hh)) if pre_bootup else None)
+        hh.boot(calibrate=calibrate, pre_bootup=(lambda: pre_bootup(hh)) if pre_bootup else None,
+                **boot_kwargs)
     return hh
 
 
@@ -1392,6 +1394,66 @@ class TestIdlerHomingRange(unittest.TestCase):
         self.idler_axis().home_position = lambda: 15.0
         self.idler.home()
         self.assertTrue(self.idler.is_homed)
+
+
+class TestFailedReselectKeepsTheLoadedGate(unittest.TestCase):
+    """
+    Seen on a real MMU2S: Klipper restarts (after an MCU shutdown) with filament still loaded
+    to the nozzle. Bootup reselects the last gate; the idler homing triggers early on both
+    attempts and select_gate() fails. Its error handling called unselect_gate(), which moves
+    the idler and so homed it again - and when that third try succeeded, the selected gate
+    was cleared. Happy Hare no longer knew whose filament was in the extruder and the next
+    print start could not unload it ("Filament detected but tool/gate is unknown").
+
+    The gate identity of loaded filament must survive a failed reselect of the same gate.
+    An empty machine keeps the old behaviour.
+    """
+
+    GATE = 3
+    RANGE = 25.0
+    EARLY_HOMINGS = 2   # both attempts of the first idler home() stop early (HOMING_ATTEMPTS)
+
+    def tearDown(self):
+        self.hh.close()
+
+    def boot(self, filament_loaded):
+        def pre_bootup(hh):
+            from extras.mmu.mmu_constants import FILAMENT_POS_LOADED, FILAMENT_POS_UNLOADED
+            axis = next(a for a in hh.printer.harness_selectors if getattr(a, 'idler', None))
+            axis.travel_max = self.RANGE
+            axis.place(axis.carriage)
+            real_home_position = axis.home_position
+            early = [self.EARLY_HOMINGS]
+
+            def home_position():
+                # The first homings stop 10mm early, later ones reach the endstop
+                if early[0] > 0:
+                    early[0] -= 1
+                    return 15.0
+                return real_home_position()
+            axis.home_position = home_position
+            if filament_loaded:
+                hh.place_filament(self.GATE, position=hh.filament().layout['extruder'] + 50.0)
+            hh.mmu.set_filament_pos_state(
+                FILAMENT_POS_LOADED if filament_loaded else FILAMENT_POS_UNLOADED, silent=True)
+
+        self.hh = prusa_session({
+            ('mmu_unit_parameters unit0', 'idler_homing_range'): str(self.RANGE),
+            ('mmu_unit_parameters unit0', 'idler_homing_tolerance'): '2.0',
+        }, calibrate=True, pre_bootup=pre_bootup, selected_gate=self.GATE, selector_last_pos=True)
+        self.idler = self.hh.mmu.mmu_unit(0).selector.idler
+
+    def test_a_failed_reselect_with_filament_loaded_keeps_the_gate(self):
+        self.boot(filament_loaded=True)
+        self.assertIn('Idler homing triggered after', "\n".join(self.hh.errors))
+        self.assertEqual(self.hh.mmu.gate_selected, self.GATE)
+        self.assertEqual(self.hh.mmu.tool_selected, self.GATE)
+
+    def test_a_failed_reselect_of_an_empty_machine_still_clears_the_gate(self):
+        self.boot(filament_loaded=False)
+        from extras.mmu.mmu_constants import TOOL_GATE_UNKNOWN    # only once the fake tree exists
+        self.assertIn('Idler homing triggered after', "\n".join(self.hh.errors))
+        self.assertEqual(self.hh.mmu.gate_selected, TOOL_GATE_UNKNOWN)
 
 
 class TestMultiUnitSelectors(SelectorTestCase):
