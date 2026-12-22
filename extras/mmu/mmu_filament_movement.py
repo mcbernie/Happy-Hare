@@ -54,6 +54,9 @@ GateHomeProfile = namedtuple('GateHomeProfile', ['endstop', 'homing_max', 'parki
 
 class MmuFilamentMovement:
 
+    EXTRUDER_HOMING_GLITCH_RETRIES = 2  # unconfirmed extruder endstop triggers ignored per homing
+    ENDSTOP_CONFIRM_MARGIN = 0.05       # s beyond a sensor's debounce_delay before reading it
+
 # -----------------------------------------------------------------------------------------------------------
 # GATE LOADING LOGIC
 # -----------------------------------------------------------------------------------------------------------
@@ -1714,13 +1717,7 @@ class MmuFilamentMovement:
             # being physically pushed as the filament engages it (e.g. the MK3S
             # IR sensor). A stationary gear (holding or cogging) can't move, so
             # the filament slips at the MMU gear and the sensor never triggers.
-            homing_movement, homed, measured, _ = self.move_filament(
-                "Homing filament to extruder endstop",
-                homing_max,
-                motor=homing_motor,
-                homing_move=1,
-                endstop_name=u.p.extruder_homing_endstop,
-            )
+            homing_movement, homed, measured = self._home_to_extruder_endstop(homing_max, homing_motor)
 
             if homed:
                 self.log_debug(
@@ -1762,6 +1759,63 @@ class MmuFilamentMovement:
 
         self.log_trace_exit(f"_home_to_extruder() => (homing_movement={homing_movement})")
         return homing_movement
+
+
+    def _home_to_extruder_endstop(self, homing_max, homing_motor):
+        """
+        Homing move to the extruder endstop that rejects a trigger the sensor does not confirm.
+
+        The endstop fires on the raw pin, so one glitch ends the move short of the sensor.
+        If the sensor has a debounce_delay, every trigger is checked against the debounced
+        state (see _confirm_endstop_trigger); an unconfirmed one is treated as a glitch and
+        homing continues with the distance left, up to EXTRUDER_HOMING_GLITCH_RETRIES times.
+
+        Args:
+            homing_max: Maximum total homing distance.
+            homing_motor: Motor(s) driving the homing move.
+
+        Returns:
+            (homing_movement, homed, measured) summed over all homing moves.
+        """
+        endstop = self.mmu_unit().p.extruder_homing_endstop
+        homing_movement = measured = 0.
+        for _attempt in range(self.EXTRUDER_HOMING_GLITCH_RETRIES + 1):
+            actual, homed, delta_measured, _ = self.move_filament(
+                "Homing filament to extruder endstop",
+                homing_max - homing_movement,
+                motor=homing_motor,
+                homing_move=1,
+                endstop_name=endstop,
+            )
+            homing_movement += actual
+            measured += delta_measured
+            if not homed or self._confirm_endstop_trigger(endstop):
+                return homing_movement, homed, measured
+            self.log_info(
+                f"Extruder endstop '{endstop}' triggered after {homing_movement:.1f}mm but was "
+                f"not confirmed by the debounced sensor (glitch?), continuing homing"
+            )
+            if homing_movement >= homing_max:
+                break
+        return homing_movement, False, measured
+
+
+    def _confirm_endstop_trigger(self, endstop):
+        """
+        Whether a homing trigger on a switch sensor is real.
+
+        Waits the sensor's debounce_delay (plus a margin) so its debounced state has settled,
+        then reads it. A sensor without a debounce_delay, or one whose state is unavailable
+        (e.g. disabled), cannot tell more than the trigger did, so the trigger is trusted.
+        """
+        sensor = self.sensor_manager.get_sensor_obj(endstop)
+        delay = getattr(sensor, 'debounce_delay', 0.) if sensor is not None else 0.
+        if delay <= 0.:
+            return True
+        self.movequeue_wait()
+        self.movequeue_dwell(delay + self.ENDSTOP_CONFIRM_MARGIN)
+        self.movequeue_wait()
+        return self.sensor_manager.check_sensor(endstop) is not False
 
 
     def _home_to_extruder_collision_detection(self, homing_max):

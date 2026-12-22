@@ -401,6 +401,9 @@ class MmuSwitchSensor(MmuSensor):
         super().__init__(config, name_prefix, gate, **kwargs)
 
         self.switch_pin = switch_pin
+        # Same option Klipper's DebounceButton reads below. Kept so homing can wait for the
+        # debounced state before trusting a raw endstop trigger (see _confirm_endstop_trigger)
+        self.debounce_delay = config.getfloat('debounce_delay', 0., minval=0.)
         if switch_pin is not None:
             buttons = self.printer.load_object(config, 'buttons')
             # TODO debounce_delay will be read for supplied config, could this solve mmu_entry flutter issue?
